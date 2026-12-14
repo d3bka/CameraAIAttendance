@@ -73,9 +73,22 @@ class UpdateTests(unittest.TestCase):
     def test_installed_file_validation(self):
         bad = Path(self.tmp.name) / 'u.json'
         bad.write_text(json.dumps({'repo': 'x/y', 'sha': 'nothex'}), encoding='utf-8')
-        self.assertIsNone(updates.installed(bad))
-        self.assertIsNone(updates.installed(Path(self.tmp.name) / 'missing.json'))
+        no_git = Path(self.tmp.name) / 'no-git'
+        self.assertIsNone(updates.installed(bad, no_git))
+        self.assertIsNone(updates.installed(Path(self.tmp.name) / 'missing.json', no_git))
         self.assertEqual(updates.installed()['repo'], 'd3bka/CameraAIAttendance')  # the real file of this install
+
+    def test_installed_commit_from_git_clone(self):
+        cfg = Path(self.tmp.name) / 'u.json'
+        cfg.write_text(json.dumps({'repo': 'x/y', 'sha': 'a' * 40}), encoding='utf-8')
+        git = Path(self.tmp.name) / '.git'
+        (git / 'refs' / 'heads').mkdir(parents=True)
+        (git / 'HEAD').write_text('ref: refs/heads/main\n', encoding='ascii')
+        self.assertEqual(updates.installed(cfg, git)['sha'], 'a' * 40)  # no ref yet -> UPSTREAM.json
+        (git / 'packed-refs').write_text(f'# pack-refs\n{"c" * 40} refs/heads/main\n', encoding='ascii')
+        self.assertEqual(updates.installed(cfg, git)['sha'], 'c' * 40)
+        (git / 'refs' / 'heads' / 'main').write_text('b' * 40 + '\n', encoding='ascii')
+        self.assertEqual(updates.installed(cfg, git)['sha'], 'b' * 40)  # loose ref wins
 
     def _link(self, role, chat):
         payload = {'username': f'u{chat}', 'role': role}

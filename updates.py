@@ -26,14 +26,38 @@ SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 ATOM = '{http://www.w3.org/2005/Atom}'
 
 
-def installed(path=ROOT / 'UPSTREAM.json'):
+def git_head(git_dir=ROOT / '.git'):
+    """Commit checked out in a git working copy (read from .git, no git binary needed); None if not a clone."""
+    git_dir = Path(git_dir)
+    try:
+        head = (git_dir / 'HEAD').read_text(encoding='ascii').strip()
+        if SHA_RE.fullmatch(head):
+            return head  # detached HEAD
+        ref = head.removeprefix('ref:').strip()
+        loose = git_dir / ref
+        if loose.is_file():
+            sha = loose.read_text(encoding='ascii').strip()
+            return sha if SHA_RE.fullmatch(sha) else None
+        for line in (git_dir / 'packed-refs').read_text(encoding='ascii').splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == ref and SHA_RE.fullmatch(parts[0]):
+                return parts[0]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def installed(path=ROOT / 'UPSTREAM.json', git_dir=ROOT / '.git'):
+    """Repo/branch from UPSTREAM.json; the installed commit from the git clone when there is one
+    (a sha committed inside the repo would always lag one commit behind), else UPSTREAM.json's sha (ZIP installs)."""
     try:
         data = json.loads(Path(path).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return None
-    if not SHA_RE.fullmatch(str(data.get('sha', ''))) or not re.fullmatch(r'[\w.-]+/[\w.-]+', str(data.get('repo', ''))):
+    sha = git_head(git_dir) or str(data.get('sha', ''))
+    if not SHA_RE.fullmatch(sha) or not re.fullmatch(r'[\w.-]+/[\w.-]+', str(data.get('repo', ''))):
         return None
-    return {'repo': data['repo'], 'branch': str(data.get('branch') or 'main'), 'sha': data['sha']}
+    return {'repo': data['repo'], 'branch': str(data.get('branch') or 'main'), 'sha': sha}
 
 
 def _get(url, timeout=20):
