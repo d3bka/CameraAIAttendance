@@ -60,8 +60,8 @@ IP-камеры в классах ──RTSP──► face_worker.py (одна �
 
 - **Заявка → кабинет за минуты.** Кнопка «Подключить свою школу» на странице входа → супер-админ одобряет → директор получает одноразовую ссылку (72 ч) и сам задаёт логин и пароль. Учителя приглашаются такими же ссылками; пароли никто не пересылает.
 - **Импорт из Excel/CSV** (колонки «ФИО» или «Фамилия + Имя», «Класс», «Код» — на русском, узбекском или английском; предпросмотр перед записью), **фото архивом ZIP** (файлы названы кодами учеников), массовый перевод между классами, копирование расписания одного дня на неделю, **выгрузка журнала в Excel** (П/О/Н/У), журнал для телефона.
-- **Telegram — один бот платформы.** Родитель открывает личную ссылку ребёнка и получает «пришёл в 08:03», «опоздал», «не отмечен на 1-м уроке»; администрация и группа школы — «камера не работает во время урока». Бот включается супер-админом в разделе «Telegram» (токен в `data/telegram_token.txt`).
-- **Ежедневная сводка для директора** (DeepSeek, `data/deepseek_key.txt`): в сервис уходят только обезличенные цифры, имена заменяются на «Ученик#N» и подставляются обратно на сервере. Без ключа — сводка по шаблону. Отправляется в Telegram в заданное время.
+- **Telegram — один бот платформы.** Родитель открывает личную ссылку ребёнка и получает «пришёл в 08:03», «опоздал», «не отмечен на 1-м уроке»; администрация и группа школы — «камера не работает во время урока». Бот включается супер-админом в разделе «Telegram» (токен в `.env`: `ATTENDANCE_TELEGRAM_TOKEN`).
+- **Ежедневная сводка для директора** (DeepSeek, `.env`: `ATTENDANCE_DEEPSEEK_KEY`): в сервис уходят только обезличенные цифры, имена заменяются на «Ученик#N» и подставляются обратно на сервере. Без ключа — сводка по шаблону. Отправляется в Telegram в заданное время.
 - **eMaktab (бывший Kundalik.com):** публичного API нет; интеграция — через партнёрство с оператором. Пока — выгрузка в Excel.
 
 ## Быстрый старт (Windows PowerShell)
@@ -74,6 +74,46 @@ py -3 app.py                                                # http://127.0.0.1:8
 ```
 
 Демо-школы получают в названии суффикс «(тест)». Фото в них — синтетические мультяшные аватары, а не реальные дети. Пересоздать демо-данные: `py -3 manage.py seed-demo --reset`.
+
+## Настройки (.env)
+
+Все секреты и параметры запуска хранятся в файле `.env` рядом с `app.py`. Шаблон — `.env.example`:
+
+```bash
+cp .env.example .env
+chmod 600 .env      # только владелец может читать
+nano .env           # впишите ATTENDANCE_TELEGRAM_TOKEN, ATTENDANCE_DEEPSEEK_KEY и т.д.
+```
+
+`.env` читают `app.py`, `manage.py`, `face_worker.py`, `isapi_bridge.py` и `rtsp_motion_bridge.py`. Файл в `.gitignore` и в репозиторий не попадает. Настоящие переменные окружения (systemd, shell) важнее значений из файла. Другой путь к файлу: `ATTENDANCE_ENV_FILE=/path/.env`. Старые файлы `data/telegram_token.txt` и `data/deepseek_key.txt` по-прежнему работают, если переменная в `.env` пустая.
+
+## Сервер платформы на Linux (systemd)
+
+```bash
+git clone https://github.com/d3bka/CameraAIAttendance.git && cd CameraAIAttendance
+cp .env.example .env && chmod 600 .env && nano .env
+python3 manage.py create-superadmin --username superadmin
+```
+
+Для HTTPS через прокси или Cloudflare Tunnel в `.env` поставьте `ATTENDANCE_ALLOW_REMOTE=1`, `ATTENDANCE_SECURE_COOKIES=1`, `ATTENDANCE_TRUST_PROXY=1` (адрес оставьте `127.0.0.1`). Сервис `/etc/systemd/system/attendance-web.service`:
+
+```ini
+[Unit]
+Description=Camera Attendance AI platform
+After=network-online.target
+
+[Service]
+User=USER
+WorkingDirectory=/home/USER/CameraAIAttendance
+ExecStart=/usr/bin/python3 app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+После изменения `.env`: `sudo systemctl restart attendance-web`.
 
 ## Подключение школы к автоматическому режиму
 
@@ -205,6 +245,7 @@ py -3 -m unittest discover -s tests -v                  # ядро, авто-ж�
 - `app.py` — HTTP API, сессии, роли, раздача панели.
 - `core.py` — хранилище, движок автоматической посещаемости, изоляция школ, аудит.
 - `manage.py` — CLI: супер-админ, пароли, конфиг воркера, демо-данные, очистка.
+- `envfile.py`, `.env.example` — загрузка настроек и секретов из `.env`.
 - `face_worker.py` — AI-распознавание для всех камер школы по расписанию.
 - `scripts/install_autostart.ps1` — автозапуск платформы и AI в Windows.
 - `isapi_bridge.py`, `rtsp_motion_bridge.py` — мосты Hikvision ISAPI и детектор движения.

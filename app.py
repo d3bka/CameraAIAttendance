@@ -23,6 +23,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import envfile
+
+envfile.load()  # .env must be applied before core reads ATTENDANCE_TZ at import
+
 import imports
 import nvr
 import summaries
@@ -837,7 +841,7 @@ def telegram_control(h):
         raise InputError('action: check, enable или disable')
     token = _token_loader(h)
     if not token:
-        raise InputError('Нет токена: сохраните его в data/telegram_token.txt на сервере')
+        raise InputError('Нет токена: укажите ATTENDANCE_TELEGRAM_TOKEN в .env на сервере (или data/telegram_token.txt)')
     try:
         me = telegram_bot.TelegramAPI(token).call('getMe')
     except ConnectionError:
@@ -983,13 +987,18 @@ def worker_photo_quality(h, pid):
 # ============================================================== entry point
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Camera Attendance AI platform server')
-    parser.add_argument('--host', default='127.0.0.1')
-    parser.add_argument('--port', type=int, default=8080)
-    parser.add_argument('--db', default=str(ROOT / 'data' / 'platform.sqlite3'))
-    parser.add_argument('--allow-remote', action='store_true', help='Bind to a non-loopback address (only behind HTTPS proxy)')
-    parser.add_argument('--secure-cookies', action='store_true', help='Mark cookies Secure and send HSTS (HTTPS proxy)')
-    parser.add_argument('--trust-proxy', action='store_true', help='Use X-Forwarded-For from a trusted reverse proxy')
-    parser.add_argument('--no-update-check', action='store_true', help='Do not check GitHub for platform updates')
+    env = os.environ.get
+    parser.add_argument('--host', default=env('ATTENDANCE_HOST', '127.0.0.1'))
+    parser.add_argument('--port', type=int, default=int(env('ATTENDANCE_PORT', '8080')))
+    parser.add_argument('--db', default=env('ATTENDANCE_DB', str(ROOT / 'data' / 'platform.sqlite3')))
+    parser.add_argument('--allow-remote', action='store_true', default=envfile.flag('ATTENDANCE_ALLOW_REMOTE'),
+                        help='Bind to a non-loopback address (only behind HTTPS proxy)')
+    parser.add_argument('--secure-cookies', action='store_true', default=envfile.flag('ATTENDANCE_SECURE_COOKIES'),
+                        help='Mark cookies Secure and send HSTS (HTTPS proxy)')
+    parser.add_argument('--trust-proxy', action='store_true', default=envfile.flag('ATTENDANCE_TRUST_PROXY'),
+                        help='Use X-Forwarded-For from a trusted reverse proxy')
+    parser.add_argument('--no-update-check', action='store_true', default=envfile.flag('ATTENDANCE_NO_UPDATE_CHECK'),
+                        help='Do not check GitHub for platform updates')
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')

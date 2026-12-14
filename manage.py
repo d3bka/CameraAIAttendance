@@ -19,6 +19,10 @@ import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import envfile
+
+envfile.load()  # before core reads ATTENDANCE_TZ / ATTENDANCE_PBKDF2_ITERATIONS
+
 from core import (TZ, Store, InputError, generate_password, iso, minute_key, now_utc)
 
 ROOT = Path(__file__).resolve().parent

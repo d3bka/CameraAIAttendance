@@ -2,6 +2,8 @@
 import argparse
 import logging
 import os
+
+import envfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -12,6 +14,8 @@ try:
     import requests
 except ImportError:
     raise SystemExit('Install optional RTSP requirements: pip install -r requirements-rtsp.txt')
+
+envfile.load()
 
 LOG=logging.getLogger('rtsp_motion_bridge')
 

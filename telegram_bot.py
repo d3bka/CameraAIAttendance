@@ -134,7 +134,7 @@ class Bot:
         if self.api is None:
             token = self.token_loader()
             if not token:
-                self.status, self.last_error = 'error', 'Нет токена (data/telegram_token.txt)'
+                self.status, self.last_error = 'error', 'Нет токена (ATTENDANCE_TELEGRAM_TOKEN в .env)'
                 return False
             self.api = self.api_factory(token)
             me = self.api.call('getMe')

@@ -8,6 +8,8 @@ import hashlib
 import json
 import logging
 import os
+
+import envfile
 import re
 import time
 from datetime import datetime
@@ -18,6 +20,8 @@ try:
     from requests.auth import HTTPDigestAuth
 except ImportError:
     raise SystemExit('Install the optional bridge dependency: pip install requests')
+
+envfile.load()
 
 LOG=logging.getLogger('isapi_bridge')
 XML_CLOSE=re.compile(rb'</(?:[A-Za-z][\w.-]*:)?EventNotificationAlert\s*>')

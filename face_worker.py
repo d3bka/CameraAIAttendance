@@ -49,6 +49,10 @@ except ImportError:  # pragma: no cover
 
 LOG = logging.getLogger('face_worker')
 ROOT = Path(__file__).resolve().parent
+
+import envfile  # noqa: E402
+
+envfile.load()
 # Hikvision NVRs/cameras lose UDP video across subnets; TCP interleaving is reliable (overridable via the env var).
 os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp')
 MODELS = {
