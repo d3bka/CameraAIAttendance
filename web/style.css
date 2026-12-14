@@ -134,3 +134,4 @@ dialog:has(.live-frame.big){width:min(1320px,calc(100vw - 32px))}
 .msg-people{display:flex;flex-direction:column;gap:4px;max-height:36vh;overflow:auto}
 .msg-people small{color:var(--soft)}
 .msg-text{width:100%;min-height:90px;resize:vertical;background:#0f1826;color:#e6eefb;border:1px solid var(--stroke);border-radius:8px;padding:10px;font:inherit}
+.bot-avatar{width:96px;height:96px;border-radius:50%;object-fit:cover;border:1px solid #30415d}

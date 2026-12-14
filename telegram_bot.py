@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import re
 import threading
@@ -19,10 +20,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta
 
 import billing
-from core import TZ, CAMERA_ONLINE_SECONDS, InputError, NotFound, from_iso, local_today, now_utc, subscription
+from core import TZ, CAMERA_ONLINE_SECONDS, InputError, NotFound, from_iso, iso, local_today, now_utc, subscription
 
 LOG = logging.getLogger('telegram')
 TOKEN_RE = re.compile(r'^\d{6,12}:[A-Za-z0-9_-]{30,50}$')
@@ -115,6 +117,95 @@ STATUS_WORD = {
 }
 
 
+# ---------------------------------------------------------------- bot profile (one-click setup)
+# Applied by the superadmin from the panel: name, descriptions, command menu and avatar.
+# '' = default language (Russian); 'uz' = shown to users whose Telegram is in Uzbek.
+PROFILE_VERSION = 2  # bump when PROFILE or the avatar changes: running servers re-apply it once on start
+PROFILE = {
+    '': {
+        'name': 'CameraAI · Посещаемость',
+        'short_description': 'Посещаемость по камерам: пришёл, опоздал, пропустил. '
+                             'Для родителей, сотрудников и администрации.',
+        'description': '👋 CameraAI — посещаемость по обычным камерам.\n\n'
+                       'Камеры школы или компании сами отмечают, кто пришёл, а бот сразу пишет:\n'
+                       '👨‍👩‍👧 родителям — пришёл, опоздал, не был на уроке\n'
+                       '👔 сотрудникам — отметка об опоздании и сообщения руководства\n'
+                       '🏫 администрации — опоздавшие, камеры без связи, сводка дня\n\n'
+                       'Подключение: откройте ссылку от школы или организации. '
+                       'Сотрудник может просто нажать «Старт» и отправить свой номер.\n\n'
+                       '/status — сегодня\n/lang — o‘zbekcha\n/stop — отписаться',
+        'commands': [('start', 'Начать / подключиться'), ('status', 'Посещаемость сегодня'),
+                     ('lang', 'Сменить язык: русский / o‘zbekcha'), ('stop', 'Отписаться от уведомлений')],
+        'group_commands': [('link', 'Подключить группу: /link КОД'), ('status', 'Посещаемость сегодня'),
+                           ('stop', 'Отключить группу от уведомлений')],
+    },
+    'uz': {
+        'name': 'CameraAI · Davomat',
+        'short_description': 'Kameralar orqali davomat: keldi, kechikdi, qoldirdi. '
+                             'Ota-onalar, xodimlar va rahbariyat uchun.',
+        'description': '👋 CameraAI — oddiy kameralar orqali davomat.\n\n'
+                       'Maktab yoki kompaniya kameralari kim kelganini o‘zi belgilaydi, bot esa darhol yozadi:\n'
+                       '👨‍👩‍👧 ota-onalarga — keldi, kechikdi, darsda bo‘lmadi\n'
+                       '👔 xodimlarga — kechikish haqida va rahbariyat xabarlari\n'
+                       '🏫 rahbariyatga — kechikkanlar, aloqasiz kameralar, kun yakuni\n\n'
+                       'Ulanish: maktab yoki tashkilot bergan havolani oching. '
+                       'Xodim «Start»ni bosib, o‘z raqamini yuborishi kifoya.\n\n'
+                       '/status — bugun\n/lang — русский\n/stop — obunani bekor qilish',
+        'commands': [('start', 'Boshlash / ulanish'), ('status', 'Bugungi davomat'),
+                     ('lang', 'Tilni almashtirish: o‘zbekcha / русский'), ('stop', 'Xabarnomalardan voz kechish')],
+        'group_commands': [('link', 'Guruhni ulash: /link KOD'), ('status', 'Bugungi davomat'),
+                           ('stop', 'Guruhni xabarnomalardan uzish')],
+    },
+}
+AVATAR_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web', 'img', 'bot-avatar.jpg')
+JPEG_MAGIC = b'\xff\xd8\xff'
+
+
+def _cmds(pairs):
+    return [{'command': c, 'description': d} for c, d in pairs]
+
+
+def setup_profile(api, photo=None):
+    """Apply PROFILE (and a JPEG avatar, if given) to the bot. Returns one result per step;
+    a failed step does not stop the others (e.g. setMyName is rate-limited by Telegram)."""
+    steps = []
+
+    def run(label, method, files=None, **params):
+        try:
+            resp = api.call_multipart(method, files, **params) if files else api.call(method, **params)
+        except ConnectionError:
+            resp = {'ok': False, 'description': 'нет связи с api.telegram.org'}
+        err = '' if resp.get('ok') else str(resp.get('description') or 'ошибка')[:200]
+        retry = (resp.get('parameters') or {}).get('retry_after')
+        if retry:
+            err += f' (повторить через {int(retry) // 60 or 1} мин)'
+        steps.append({'step': label, 'ok': bool(resp.get('ok')), 'error': err})
+
+    for lang, p in PROFILE.items():
+        tag = f' [{lang}]' if lang else ' [ru]'
+        code = lang or None
+        run('Имя' + tag, 'setMyName', name=p['name'], language_code=code)
+        run('Описание' + tag, 'setMyDescription', description=p['description'], language_code=code)
+        run('Короткое описание' + tag, 'setMyShortDescription', short_description=p['short_description'], language_code=code)
+        run('Команды (личные чаты)' + tag, 'setMyCommands', commands=_cmds(p['commands']),
+            scope={'type': 'default'}, language_code=code)
+        run('Команды (группы)' + tag, 'setMyCommands', commands=_cmds(p['group_commands']),
+            scope={'type': 'all_group_chats'}, language_code=code)
+    if photo:
+        run('Аватар', 'setMyProfilePhoto', files={'avatar': ('avatar.jpg', photo, 'image/jpeg')},
+            photo={'type': 'static', 'photo': 'attach://avatar'})
+    return steps
+
+
+def default_avatar():
+    try:
+        with open(AVATAR_PATH, 'rb') as fh:
+            data = fh.read()
+        return data if data.startswith(JPEG_MAGIC) else None
+    except OSError:
+        return None
+
+
 def t(lang, key, **kw):
     table = TEXT.get(lang, TEXT['ru'])
     return (table[key] if key in table else TEXT['ru'][key]).format(**kw)  # platform/admin texts exist in Russian only
@@ -132,6 +223,26 @@ class TelegramAPI:
         data = urllib.parse.urlencode({k: (json.dumps(v) if isinstance(v, (dict, list)) else v)
                                        for k, v in params.items() if v is not None}).encode()
         req = urllib.request.Request(self._base + method, data=data)
+        return self._send(req, http_timeout)
+
+    def call_multipart(self, method, files, http_timeout=60, **params):
+        """POST multipart/form-data; files = {field: (filename, bytes, content_type)}."""
+        boundary = 'cam' + uuid.uuid4().hex
+        parts = []
+        for k, v in params.items():
+            if v is None:
+                continue
+            v = json.dumps(v) if isinstance(v, (dict, list)) else str(v)
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'.encode() + v.encode() + b'\r\n')
+        for field, (fname, data, ctype) in (files or {}).items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{fname}"\r\n'
+                         f'Content-Type: {ctype}\r\n\r\n'.encode() + data + b'\r\n')
+        body = b''.join(parts) + f'--{boundary}--\r\n'.encode()
+        req = urllib.request.Request(self._base + method, data=body,
+                                     headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+        return self._send(req, http_timeout)
+
+    def _send(self, req, http_timeout):
         try:
             with urllib.request.urlopen(req, timeout=http_timeout) as resp:
                 body = json.loads(resp.read())
@@ -167,6 +278,35 @@ class Bot:
         threading.Thread(target=self._poll_loop, name='tg-poll', daemon=True).start()
         threading.Thread(target=self._notify_loop, name='tg-notify', daemon=True).start()
         threading.Thread(target=self._outbox_loop, name='tg-outbox', daemon=True).start()
+        threading.Thread(target=self._profile_loop, name='tg-profile', daemon=True).start()
+
+    def ensure_profile(self):
+        """Fill the bot's name, descriptions, command menu and avatar once per PROFILE_VERSION, so a fresh
+        deployment shows a finished bot without anyone pressing the button in the panel. Returns True when done."""
+        if self.store.get_setting('telegram_profile_version') == str(PROFILE_VERSION):
+            return True
+        if self.api is None or self.status != 'running':
+            return False
+        steps = setup_profile(self.api, default_avatar())
+        failed = [s for s in steps if not s['ok']]
+        # the bot name is rate-limited by Telegram for hours: do not hold the rest of the profile hostage to it
+        if all(s['step'].startswith('Имя') for s in failed):
+            self.store.set_setting('telegram_profile_version', str(PROFILE_VERSION))
+            self.store.set_setting('telegram_profile_at', iso(now_utc()))
+            LOG.info('Telegram bot profile v%s applied%s', PROFILE_VERSION, ' (name pending)' if failed else '')
+            return True
+        LOG.warning('Telegram bot profile: %s', '; '.join(f"{s['step']}: {s['error']}" for s in failed))
+        return False
+
+    def _profile_loop(self):
+        wait = 20
+        while not self.stop.wait(wait):
+            try:
+                if self.ensure_profile():
+                    return
+            except Exception:
+                LOG.exception('bot profile setup failed')
+            wait = 3600 if self.status == 'running' else 30
 
     def enqueue(self, messages):
         """[(chat_id, text)] to send as soon as possible. Returns False when the bot is not running."""

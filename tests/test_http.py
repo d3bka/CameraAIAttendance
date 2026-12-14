@@ -172,6 +172,24 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(headers['cache-control'], 'no-store')
         self.assertNotIn('Python', headers.get('server', ''))
 
+    def test_landing_cabinet_and_images(self):
+        status, headers, body = self.request('/')
+        self.assertIn(b'id="apply-form"', body)  # public landing with the application form
+        self.assertIn(b'/landing.js', body)
+        status, _, body = self.request('/app')
+        self.assertEqual(status, 200)
+        self.assertIn(b'/app.js', body)  # the cabinet itself
+        for path in ('/landing.css', '/landing.js'):
+            self.assertEqual(self.request(path)[0], 200)
+        status, headers, body = self.request('/img/bot-avatar.jpg')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['content-type'], 'image/jpeg')
+        self.assertIn('max-age', headers['cache-control'])
+        self.assertTrue(body.startswith(b'\xff\xd8\xff'))
+        self.assertEqual(self.request('/img/shot-staff.webp')[1]['content-type'], 'image/webp')
+        for bad in ('/img/missing.jpg', '/img/../core.py', '/img/x.py', '/img/../../data/x.jpg'):
+            self.assertEqual(self.request(bad)[0], 404, bad)
+
     def test_bad_requests(self):
         auth, _ = self.login('root', 'test-fixture-pass-1')
         self.assertEqual(self.request('/api/schools', 'POST', None, {**auth, 'Content-Type': 'text/plain'}, raw=b'{"name":"x"}')[0], 400)

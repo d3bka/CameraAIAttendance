@@ -34,3 +34,6 @@ venv/
 *.jpeg
 *.png
 !docs/**/*.png
+
+# brand asset (logo, no faces): the bot avatar and landing icon
+!web/img/bot-avatar.jpg
