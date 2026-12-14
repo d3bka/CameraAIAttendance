@@ -486,7 +486,7 @@ pages.telegram = async () => {
   return h('div', {}, heading('NOTIFICATIONS', 'Telegram-бот платформы', 'Один бот для всех школ: родители получают уведомления только о своём ребёнке, сотрудники — о своей школе.'),
     panel(h('div', { class: 'panel-title-row' }, h('h2', {}, st.username ? '@' + st.username : 'Бот не подключён'), statusTag),
       st.last_error ? h('div', { class: 'alert bad' }, st.last_error) : null,
-      st.token_present ? null : h('div', { class: 'alert warn' }, 'На сервере нет токена: создайте бота у @BotFather и сохраните токен в data/telegram_token.txt.'),
+      st.token_present ? null : h('div', { class: 'alert warn' }, 'На сервере нет токена: создайте бота у @BotFather и впишите его в .env на сервере (ATTENDANCE_TELEGRAM_TOKEN=...) и перезапустите сервис.'),
       h('div', { class: 'toolbar wrap' }, st.token_present ? check : null, st.enabled ? disable : null), out),
     panel('Что получает каждый', h('ul', { class: 'steps' },
       h('li', {}, 'Родитель: «пришёл в школу в 08:03», «опоздал», «не отмечен на 1-м уроке», «был в школе, но пропустил урок».'),
