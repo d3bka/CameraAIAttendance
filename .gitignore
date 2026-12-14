@@ -16,6 +16,9 @@ models/
 *.onnx
 *.part
 
+# ---- Bundled runtimes (32-bit Python for the Hikvision SDK bridge) ----
+vendor/
+
 # ---- Python ----
 __pycache__/
 *.pyc

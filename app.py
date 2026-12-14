@@ -24,8 +24,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import imports
+import nvr
 import summaries
 import telegram_bot
+import updates
 from core import Forbidden, InputError, NotFound, Store, local_today, TZ_NAME
 
 ROOT = Path(__file__).resolve().parent
@@ -36,7 +38,7 @@ SESSION_COOKIE = 'cat_sid'
 LOG = logging.getLogger('attendance')
 
 STATIC = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/features.js': 'features.js',
-          '/style.css': 'style.css'}
+          '/staff.js': 'staff.js', '/updates.js': 'updates.js', '/cameras.js': 'cameras.js', '/style.css': 'style.css'}
 CONTENT_TYPES = {'html': 'text/html; charset=utf-8', 'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8'}
 PAGE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
             "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
@@ -109,7 +111,10 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------- plumbing
     def log_message(self, fmt, *args):
         # Request lines only; tokens travel in headers/cookies and are never logged.
-        LOG.info('%s %s', self.client_ip(), fmt % args)
+        line = fmt % args
+        if ('/api/worker/requests ' in line or '/api/worker/cameras ' in line) and '" 200 ' in line:
+            return  # polled every few seconds by the AI worker: successful polls would flood the log
+        LOG.info('%s %s', self.client_ip(), line)
 
     def client_ip(self):
         if self.server.trust_proxy:
@@ -494,6 +499,69 @@ def delete_camera(h, sid, cam):
     return h.server.store.delete_camera(sid, cam, h.actor())
 
 
+@route('PUT', r'/api/s/(\d{1,9})/cameras/(\d{1,9})', 'admin')
+def update_camera(h, sid, cam):
+    return h.server.store.update_camera(sid, cam, h.body, h.actor())
+
+
+@route('POST', r'/api/s/(\d{1,9})/cameras/(\d{1,9})/check', 'admin')
+def camera_check(h, sid, cam):
+    return h.server.store.request_snapshot(sid, cam, h.actor())
+
+
+@route('GET', r'/api/s/(\d{1,9})/cameras/(\d{1,9})/snapshot', 'admin')
+def camera_snapshot_info(h, sid, cam):
+    snap, waiting = h.server.store.get_snapshot(sid, cam)
+    if snap is None:
+        return {'state': 'waiting' if waiting else 'none'}
+    return {'state': 'ready', 'taken_at': snap['at'].isoformat(timespec='seconds'), 'has_image': snap['image'] is not None,
+            **snap['info']}
+
+
+@route('GET', r'/api/s/(\d{1,9})/cameras/(\d{1,9})/snapshot\.jpg', 'admin')
+def camera_snapshot_image(h, sid, cam):
+    snap, _ = h.server.store.get_snapshot(sid, cam)
+    if not snap or snap['image'] is None:
+        raise NotFound('Снимка нет')
+    h.send_bytes(snap['image'], 'image/jpeg', csp="default-src 'none'", cache='private, no-store')
+
+
+# ---------------------------------------------------------------- recorders (NVR)
+@route('GET', r'/api/s/(\d{1,9})/nvrs', 'admin')
+def nvr_list(h, sid):
+    return {'nvrs': h.server.store.list_nvrs(sid)}
+
+
+@route('POST', r'/api/s/(\d{1,9})/nvrs', 'admin')
+def nvr_create(h, sid):
+    return h.server.store.create_nvr(sid, h.body, h.actor())
+
+
+@route('PUT', r'/api/s/(\d{1,9})/nvrs/(\d{1,9})', 'admin')
+def nvr_update(h, sid, nid):
+    return h.server.store.update_nvr(sid, nid, h.body, h.actor())
+
+
+@route('DELETE', r'/api/s/(\d{1,9})/nvrs/(\d{1,9})', 'admin')
+def nvr_delete(h, sid, nid):
+    return h.server.store.delete_nvr(sid, nid, h.actor())
+
+
+@route('GET', r'/api/s/(\d{1,9})/nvrs/(\d{1,9})/channels', 'admin')
+def nvr_channels(h, sid, nid):
+    rec = h.server.store.nvr_secret(sid, nid)
+    args = (rec['host'], rec['http_port'], rec['username'], rec['password'])
+    try:
+        info = nvr.device_info(*args)
+        channels = nvr.list_channels(*args)
+    except nvr.NvrError as exc:
+        raise InputError(str(exc)) from None
+    used = {(c['nvr_id'], c['nvr_channel']): c['name'] for c in h.server.store.list_cameras(sid) if c['nvr_id']}
+    for ch in channels:
+        ch['camera'] = used.get((nid, ch['channel']))
+    return {'device': info, 'channels': channels, 'stream_encrypted': nvr.stream_encrypted(*args)}
+
+
 @route('GET', r'/api/s/(\d{1,9})/lessons', 'staff')
 def lessons(h, sid):
     return {'lessons': h.server.store.list_lessons(sid, h.query_int('class_id'))}
@@ -674,6 +742,52 @@ def export_attendance(h, sid):
     h.wfile.write(data)
 
 
+# ============================================================== staff (teachers / employees at the gate cameras)
+@route('GET', r'/api/s/(\d{1,9})/staff', 'admin')
+def staff_list(h, sid):
+    return {'staff': h.server.store.list_staff(sid)}
+
+
+@route('POST', r'/api/s/(\d{1,9})/staff', 'admin')
+def staff_create(h, sid):
+    return h.server.store.create_staff(sid, h.body, h.actor())
+
+
+@route('PUT', r'/api/s/(\d{1,9})/staff/(\d{1,9})', 'admin')
+def staff_update(h, sid, pid):
+    return h.server.store.update_staff(sid, pid, h.body, h.actor())
+
+
+@route('DELETE', r'/api/s/(\d{1,9})/staff/(\d{1,9})', 'admin')
+def staff_delete(h, sid, pid):
+    return h.server.store.delete_staff(sid, pid, h.actor())
+
+
+@route('GET', r'/api/s/(\d{1,9})/staff/attendance', 'admin')
+def staff_attendance(h, sid):
+    return h.server.store.staff_attendance(sid, h.query('date') or local_today())
+
+
+@route('PUT', r'/api/s/(\d{1,9})/staff/marks', 'admin')
+def staff_mark(h, sid):
+    return h.server.store.set_staff_mark(sid, h.body, h.actor())
+
+
+@route('GET', r'/api/s/(\d{1,9})/export/staff.csv', 'admin')
+def export_staff(h, sid):
+    today = local_today()
+    header, rows = h.server.store.export_staff(sid, h.query('from') or today, h.query('to') or today)
+    data = imports.csv_bytes(header, rows)
+    h.send_response(200)
+    h.send_header('Content-Type', 'text/csv; charset=utf-8')
+    h.send_header('Content-Disposition', f'attachment; filename="staff_{h.query("from") or today}.csv"')
+    h.send_header('Content-Length', str(len(data)))
+    h.send_header('Cache-Control', 'no-store')
+    h.common_headers()
+    h.end_headers()
+    h.wfile.write(data)
+
+
 # ============================================================== telegram (one platform bot)
 def _bot_username(h):
     username = h.server.store.get_setting('telegram_bot_username')
@@ -743,8 +857,25 @@ def telegram_control(h):
 @route('POST', r'/api/telegram/staff-link', 'session')
 def telegram_staff_link(h):
     username = _bot_username(h)
-    code = h.server.store.tg_staff_code(h.user)
+    code = h.server.store.tg_staff_code(h.user, h.body.get('school_id'))
     return {'url': f'https://t.me/{username}?start={code}'}
+
+
+# ============================================================== platform updates (superadmin)
+@route('GET', r'/api/updates', 'super')
+def updates_status(h):
+    return {'status': updates.status(h.server.store), 'installed': updates.installed()}
+
+
+@route('POST', r'/api/updates/check', 'super')
+def updates_check(h):
+    if _throttled(h, h.server.summary_throttle):
+        return None
+    h.server.summary_throttle.fail(h.client_ip())
+    try:
+        return {'status': updates.check(h.server.store), 'installed': updates.installed()}
+    except RuntimeError as exc:
+        raise InputError(str(exc)) from None
 
 
 @route('POST', r'/api/s/(\d{1,9})/telegram/group-link', 'admin')
@@ -817,6 +948,22 @@ def worker_schedule(h):
     return h.server.store.worker_schedule(h.token_sid)
 
 
+@route('GET', r'/api/worker/cameras', 'token')
+def worker_cameras(h):
+    return h.server.store.worker_cameras(h.token_sid)
+
+
+@route('GET', r'/api/worker/requests', 'token')
+def worker_requests(h):
+    return {'snapshot': h.server.store.pending_snapshot_requests(h.token_sid)}
+
+
+@route('POST', r'/api/worker/snapshot', 'token', limit=4 * 1024 * 1024)
+def worker_snapshot(h):
+    image = _decode_upload(h) if h.body.get('data_base64') else None
+    return h.server.store.store_snapshot(h.token_sid, h.body, image)
+
+
 @route('GET', r'/api/worker/photos/(\d{1,9})', 'token')
 def worker_photo(h, pid):
     path, mime = h.server.store.photo_file(h.token_sid, pid)
@@ -842,6 +989,7 @@ def main(argv=None):
     parser.add_argument('--allow-remote', action='store_true', help='Bind to a non-loopback address (only behind HTTPS proxy)')
     parser.add_argument('--secure-cookies', action='store_true', help='Mark cookies Secure and send HSTS (HTTPS proxy)')
     parser.add_argument('--trust-proxy', action='store_true', help='Use X-Forwarded-For from a trusted reverse proxy')
+    parser.add_argument('--no-update-check', action='store_true', help='Do not check GitHub for platform updates')
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -885,8 +1033,10 @@ def main(argv=None):
     server.deepseek_model = os.environ.get('ATTENDANCE_DEEPSEEK_MODEL', summaries.DEFAULT_MODEL)
     server.telegram_token_loader = load_token
     server.bot = telegram_bot.Bot(store, load_token, summary_fn=lambda sid, day: summaries.generate(
-        store, sid, day, load_deepseek_key(), server.deepseek_model))
+        store, sid, day, load_deepseek_key(), server.deepseek_model), update_fn=lambda: updates.notifications(store))
     server.bot.start()  # stays idle until a superadmin enables it in the panel
+    if not args.no_update_check:
+        updates.UpdateChecker(store).start()  # GitHub check every 6 h; admins are told via the panel and Telegram
     print(f'Camera Attendance AI → http://{args.host}:{args.port}', flush=True)
     try:
         server.serve_forever()

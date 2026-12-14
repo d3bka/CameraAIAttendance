@@ -93,6 +93,134 @@ def cmd_purge(args):
     print(open_store(args).purge(args.days))
 
 
+# ----------------------------------------------------------------------------- staff import from a Word table
+_W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+_R = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+_A = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+_HEADERS = {'num': ('№', 'n', 't/r', '#'), 'name': ('f.i.sh', 'fish', 'фио', 'f.i.o', 'fio'),
+            'position': ('lavozim', 'должност', 'position', 'fan'), 'code': ('pnfl', 'pinfl', 'пинфл', 'jshshir', 'код'),
+            'photo': ('rasm', 'фото', 'photo', 'surat')}
+
+
+def parse_staff_docx(path):
+    """Rows of the first table that has an 'F.I.Sh / ФИО' header: [{'num','name','position','code','photo': bytes|None}]."""
+    import zipfile
+    from xml.etree import ElementTree as ET
+    with zipfile.ZipFile(path) as z:
+        rels = {r.get('Id'): r.get('Target') for r in ET.fromstring(z.read('word/_rels/document.xml.rels'))}
+        body = ET.fromstring(z.read('word/document.xml'))
+
+        def cell(tc):
+            text = ' '.join(''.join(t.text or '' for t in tc.iter(_W + 't')).split())
+            blips = [rels.get(b.get(_R + 'embed')) for b in tc.iter(_A + 'blip')]
+            image = None
+            if blips and blips[0]:
+                member = 'word/' + blips[0].lstrip('/').removeprefix('word/')
+                info = z.getinfo(member)
+                if info.file_size <= 20 * 1024 * 1024:
+                    image = z.read(member)
+            return text, image
+
+        for tbl in body.iter(_W + 'tbl'):
+            rows = [[cell(tc) for tc in tr.findall(_W + 'tc')] for tr in tbl.iter(_W + 'tr')]
+            if not rows:
+                continue
+            header = [t.lower() for t, _ in rows[0]]
+            cols = {}
+            for key, names in _HEADERS.items():
+                for i, h in enumerate(header):
+                    if key not in cols and any(n == h or (len(n) > 2 and n in h) for n in names):
+                        cols[key] = i
+            if 'name' not in cols:
+                continue
+            out = []
+            for r in rows[1:]:
+                get = lambda k: r[cols[k]] if k in cols and cols[k] < len(r) else ('', None)  # noqa: E731
+                name = get('name')[0]
+                if not name:
+                    continue
+                photo = get('photo')[1] or next((img for _, img in r if img), None)
+                out.append({'num': get('num')[0], 'name': name, 'position': get('position')[0],
+                            'code': get('code')[0].replace(' ', ''), 'photo': photo})
+            return out
+    raise SystemExit('В документе не найдена таблица с колонкой «F.I.Sh / ФИО»')
+
+
+def _parse_ranges(spec):
+    picked = set()
+    for part in (spec or '').split(','):
+        part = part.strip()
+        if '-' in part:
+            a, b = part.split('-', 1)
+            picked.update(range(int(a), int(b) + 1))
+        elif part:
+            picked.add(int(part))
+    return picked
+
+
+def prepare_reference_photo(data, min_height=480):
+    """Small passport-style pictures (~120x160 in Word tables) are upscaled so the face is >60 px:
+    the AI worker rejects smaller reference faces. Needs OpenCV (the .venv of the AI worker)."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return data
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None or image.shape[0] >= min_height:
+        return data
+    scale = min_height / image.shape[0]
+    image = cv2.resize(image, (round(image.shape[1] * scale), min_height), interpolation=cv2.INTER_CUBIC)
+    ok, buf = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    return buf.tobytes() if ok else data
+
+
+def cmd_import_staff(args):
+    store = open_store(args)
+    school = store.get_school(args.school_id)
+    people = parse_staff_docx(args.file)
+    if args.rows:
+        wanted = _parse_ranges(args.rows)
+        people = [p for p in people if p['num'].rstrip('.').isdigit() and int(p['num'].rstrip('.')) in wanted]
+    if not people:
+        raise SystemExit('Нет строк для импорта (проверьте --rows)')
+    existing = {s['code']: s for s in store.list_staff(args.school_id)}
+    print(f"Школа: {school['name']}. Строк к импорту: {len(people)}")
+    if not args.apply:
+        for p in people:
+            action = 'обновить' if p['code'] in existing else 'создать'
+            print(f"  {p['num']:>3}  {action:8} {p['name']} — {p['position']}  фото: {'да' if p['photo'] else 'НЕТ'}")
+        print('Это предпросмотр. Добавьте --apply --consent-confirmed, чтобы записать.')
+        return
+    if not args.consent_confirmed:
+        raise SystemExit('Нужен флаг --consent-confirmed: письменные согласия сотрудников на обработку фото получены')
+    created = updated = photos = 0
+    for p in people:
+        code = p['code'] or None
+        if code and code in existing:
+            pid = existing[code]['id']
+            store.update_staff(args.school_id, pid, {'full_name': p['name'], 'position': p['position']})
+            updated += 1
+        else:
+            pid = store.create_staff(args.school_id, {'code': code, 'full_name': p['name'], 'position': p['position'],
+                                                      'consent_confirmed': True})['id']
+            created += 1
+        if p['photo']:
+            data = prepare_reference_photo(p['photo'])
+            known = {ph['id'] for ph in (existing.get(code) or {}).get('photos', [])}
+            with store.connect() as db:
+                dup = db.execute('SELECT 1 FROM photos WHERE student_id=? AND sha256=?',
+                                 (pid, hashlib.sha256(data).hexdigest())).fetchone()
+            if not dup and len(known) < 5:
+                try:
+                    store.add_photo(args.school_id, pid, data)
+                    photos += 1
+                except InputError as exc:
+                    print(f"  ! {p['name']}: фото не принято: {exc}")
+    print(f'Готово: создано {created}, обновлено {updated}, новых фото {photos}.')
+    print('Проверка фото AI-воркером: .venv\\Scripts\\python face_worker.py --config data\\cameras-school-N.json --check-photos')
+
+
 # ----------------------------------------------------------------------------- synthetic avatars
 def _png(width, height, rows):
     raw = b''.join(b'\x00' + bytes(r) for r in rows)
@@ -310,6 +438,13 @@ def main(argv=None):
     p = sub.add_parser('purge', help='Удалить события/отметки старше N дней')
     p.add_argument('--days', type=int, default=365)
     p.set_defaults(fn=cmd_purge)
+    p = sub.add_parser('import-staff', help='Импорт сотрудников (ФИО, должность, ПИНФЛ, фото) из таблицы Word .docx')
+    p.add_argument('--school-id', type=int, required=True)
+    p.add_argument('--file', required=True, help='Путь к .docx')
+    p.add_argument('--rows', help='Номера строк по колонке №, например 11-36 или 1,3,5-9')
+    p.add_argument('--apply', action='store_true', help='Записать (без флага — только предпросмотр)')
+    p.add_argument('--consent-confirmed', action='store_true', help='Письменные согласия сотрудников получены')
+    p.set_defaults(fn=cmd_import_staff)
     args = parser.parse_args(argv)
     try:
         args.fn(args)

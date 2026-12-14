@@ -497,11 +497,12 @@ pages.telegram = async () => {
 const _baseProfileDialog = profileDialog;
 profileDialog = function () {
   _baseProfileDialog();
-  if (!state.me.school_id) return;
+  if (!state.me.school_id && !(isSuper() && state.sid)) return;
   $('dialog-body').insertBefore(h('button', { type: 'button', class: 'btn secondary', onclick: async () => {
-    try { const r = await api('/api/telegram/staff-link', 'POST', {}); window.open(r.url, '_blank', 'noopener'); }
+    try { const r = await api('/api/telegram/staff-link', 'POST', isSuper() ? { school_id: state.sid } : {}); window.open(r.url, '_blank', 'noopener'); }
     catch (e) { toast(e.message, true); }
-  } }, '✈ Получать уведомления школы в Telegram'), $('dialog-body').children[1] || null);
+  } }, isSuper() ? '✈ Уведомления в Telegram (выбранная школа + обновления платформы)' : '✈ Получать уведомления школы в Telegram'),
+  $('dialog-body').children[1] || null);
 };
 
 const _baseUsers = pages.users;

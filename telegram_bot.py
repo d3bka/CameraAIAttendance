@@ -44,6 +44,8 @@ TEXT = {
         'lang_set': 'Язык: русский',
         'summary': '📊 Сводка посещаемости за {day}\n\n{text}',
         'group_only_admin': 'Команда работает только в группе.',
+        'update': '🆕 Доступно обновление платформы посещаемости ({count}):\n{changes}\n\n{url}\n'
+                  'Установка — вручную администратором (в установке есть свои доработки).',
     },
     'uz': {
         'help': 'Maktab davomat boti.\n\nXabarnomalarni olish uchun maktab bergan shaxsiy havolani oching.\n'
@@ -63,6 +65,8 @@ TEXT = {
         'lang_set': 'Til: o‘zbekcha',
         'summary': '📊 {day} davomat hisoboti (rus tilida)\n\n{text}',
         'group_only_admin': 'Buyruq faqat guruhda ishlaydi.',
+        'update': '🆕 Davomat platformasi uchun yangilanish mavjud ({count}):\n{changes}\n\n{url}\n'
+                  'O‘rnatish administrator tomonidan qo‘lda bajariladi.',
     },
 }
 STATUS_WORD = {
@@ -104,9 +108,10 @@ class TelegramAPI:
 
 
 class Bot:
-    def __init__(self, store, token_loader, api_factory=TelegramAPI, summary_fn=None):
+    def __init__(self, store, token_loader, api_factory=TelegramAPI, summary_fn=None, update_fn=None):
         self.store = store
         self.summary_fn = summary_fn  # (school_id, day) -> {'text', ...}; daily report for staff chats
+        self.update_fn = update_fn  # () -> [(chat_id, lang, 'update', fields)]; platform update notices for admins
         self.token_loader = token_loader
         self.api_factory = api_factory
         self.api = None
@@ -250,6 +255,8 @@ class Bot:
         items = list(self.store.tg_pending_notifications(now))
         if self.summary_fn is not None:
             items += self.daily_summaries(now)
+        if self.update_fn is not None:
+            items += self.update_fn()
         for item in items:
             chat_id, lang, key, fields = item
             text = t(lang, key, **fields)

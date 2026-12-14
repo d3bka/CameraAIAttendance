@@ -29,6 +29,7 @@ import re
 import os
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import threading
@@ -48,6 +49,8 @@ except ImportError:  # pragma: no cover
 
 LOG = logging.getLogger('face_worker')
 ROOT = Path(__file__).resolve().parent
+# Hikvision NVRs/cameras lose UDP video across subnets; TCP interleaving is reliable (overridable via the env var).
+os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;tcp')
 MODELS = {
     'detector': ('face_detection_yunet_2023mar.onnx',
                  'https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',
@@ -438,6 +441,121 @@ class Confirmer:
 
 
 # --------------------------------------------------------------------------- I/O
+def frame_garbled(frame) -> bool:
+    """Frames decoded without their reference data (Hik-Connect stream encryption, heavy packet loss) come out as
+    flat saturated green. Such video must never be treated as 'the camera works, nobody was there'."""
+    if frame is None or frame.size == 0:
+        return False
+    small = cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA).astype(np.int16)
+    b, g, r = small[..., 0], small[..., 1], small[..., 2]
+    greenish = np.mean((g > r + 40) & (g > b + 40))
+    return bool(greenish > 0.6)
+
+
+HIK_PYTHON32 = Path(os.environ.get('HIK_PYTHON32', ROOT / 'vendor' / 'python32' / 'py' / 'python.exe'))
+
+
+class HikCapture:
+    """cv2.VideoCapture look-alike for hik://user:pass@nvr:8000/<channel>?stream=main&http=80.
+    Runs hik_bridge.py under 32-bit Python (official Hikvision SDK, decrypts Hik-Connect encrypted streams)
+    and reads raw YV12 frames from its stdout. Credentials go to the bridge via environment, not argv."""
+
+    def __init__(self, source, first_frame_timeout=25.0):
+        from urllib.parse import parse_qs, unquote
+        u = urlsplit(source)
+        q = parse_qs(u.query)
+        self.error = ''
+        self.proc = None
+        self._pending = None
+        if not HIK_PYTHON32.is_file():
+            self.error = f'Нет 32-битного Python для SDK Hikvision ({HIK_PYTHON32})'
+            return
+        env = dict(os.environ, HIK_USER=unquote(u.username or 'admin'), HIK_PASSWORD=unquote(u.password or ''))
+        cmd = [str(HIK_PYTHON32), '-I', str(ROOT / 'hik_bridge.py'), '--host', u.hostname or '', '--sdk-port', str(u.port or 8000),
+               '--http-port', q.get('http', ['80'])[0], '--channel', u.path.strip('/') or '1',
+               '--stream', q.get('stream', ['main'])[0], '--fps', q.get('fps', ['6'])[0]]
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except OSError as exc:
+            self.error = f'Мост SDK не запустился: {exc}'
+            return
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+        result = {}
+        reader = threading.Thread(target=lambda: result.setdefault('frame', self._read_frame()), daemon=True)
+        reader.start()
+        reader.join(first_frame_timeout)
+        frame = result.get('frame')
+        if frame is None:
+            self.error = self.error or 'Регистратор не прислал видео через SDK'
+            self.release()
+        else:
+            self._pending = frame
+
+    def _read_stderr(self):
+        for line in self.proc.stderr:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get('event') in ('fatal', 'error'):
+                self.error = str(msg.get('message', ''))[:200]
+                LOG.warning('Hikvision SDK: %s', self.error)
+
+    def _read_exact(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.proc.stdout.read(n - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return bytes(buf)
+
+    def _read_frame(self):
+        if self.proc is None:
+            return None
+        head = self._read_exact(16)
+        if head is None or head[:4] != b'YV12':
+            return None
+        w, h, size = struct.unpack('<III', head[4:])
+        data = self._read_exact(size)
+        if data is None or size < w * h * 3 // 2:
+            return None
+        yuv = np.frombuffer(data, np.uint8)[: w * h * 3 // 2].reshape(h * 3 // 2, w)
+        return cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_YV12)
+
+    def isOpened(self):
+        return self.proc is not None and (self._pending is not None or self.proc.poll() is None)
+
+    def read(self):
+        if self._pending is not None:
+            frame, self._pending = self._pending, None
+            return True, frame
+        frame = self._read_frame()
+        return frame is not None, frame
+
+    def get(self, prop):
+        return 0
+
+    def release(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def open_capture(source):
+    """RTSP over TCP: Hikvision recorders often drop UDP video between subnets.
+    hik:// goes through the official Hikvision SDK bridge (encrypted NVR streams)."""
+    if isinstance(source, str) and source.lower().startswith('hik://'):
+        return HikCapture(source)
+    if isinstance(source, str) and source.lower().startswith('rtsp'):
+        return cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+    return cv2.VideoCapture(source)
+
+
 class FrameGrabber(threading.Thread):
     """Continuously reads the stream and keeps only the newest frame (no RTSP lag on slow CPUs)."""
 
@@ -450,6 +568,7 @@ class FrameGrabber(threading.Thread):
         self.frame = None
         self.frame_time = 0.0
         self.frames = 0
+        self.error = ''  # human-readable reason shown in the panel ('' = fine)
         self.stop = threading.Event()
 
     def latest(self):
@@ -459,14 +578,17 @@ class FrameGrabber(threading.Thread):
     def run(self):
         while not self.stop.is_set():
             if self.guard is not None and not self.guard():
+                self.error = 'Камера не прошла проверку подлинности (MAC); подключение заблокировано'
                 self.stop.wait(30)
                 continue
-            cap = cv2.VideoCapture(self.source)
+            cap = open_capture(self.source)
             if not cap.isOpened():
+                self.error = getattr(cap, 'error', '') or 'Не удалось открыть видеопоток (адрес, логин/пароль или сеть)'
                 LOG.warning('Cannot open video source; retrying in 5 s')
                 self.stop.wait(5)
                 continue
             fps = cap.get(cv2.CAP_PROP_FPS) or 25
+            self.error = ''
             LOG.info('Video source connected')
             try:
                 while not self.stop.is_set():
@@ -484,6 +606,7 @@ class FrameGrabber(threading.Thread):
                 LOG.info('Video file finished')
                 self.stop.set()
                 return
+            self.error = 'Видеопоток прервался или кадры не декодируются'
             LOG.warning('Video stream lost; reconnecting in 5 s')
             self.stop.wait(5)
 
@@ -528,10 +651,26 @@ class Platform:
         except (requests.RequestException, ValueError):
             return False
 
-    def heartbeat(self, ok, stats, idle=False):
+    def cameras(self):
+        """Camera sources configured in the panel: {camera_key: url}."""
+        return self.get_json('/api/worker/cameras').get('cameras', {})
+
+    def requests_pending(self):
+        return self.get_json('/api/worker/requests').get('snapshot', [])
+
+    def snapshot(self, camera_key, jpeg_bytes, info):
+        payload = {'camera_key': camera_key, **info}
+        if jpeg_bytes:
+            payload['data_base64'] = base64.b64encode(jpeg_bytes).decode('ascii')
+        try:
+            self.session.post(self.api + '/api/worker/snapshot', json=payload, timeout=20)
+        except requests.RequestException as exc:
+            LOG.warning('[%s] snapshot upload failed: %s', camera_key, type(exc).__name__)
+
+    def heartbeat(self, ok, stats, idle=False, error=''):
         try:
             r = self.session.post(self.api + '/api/worker/heartbeat',
-                                  json={'camera_key': self.camera_key, 'ok': ok, 'idle': idle, **stats}, timeout=10)
+                                  json={'camera_key': self.camera_key, 'ok': ok, 'idle': idle, 'error': error, **stats}, timeout=10)
             if r.status_code >= 400:
                 LOG.warning('[%s] heartbeat rejected: HTTP %s %s', self.camera_key, r.status_code, r.text[:200])
         except requests.RequestException as exc:
@@ -668,6 +807,11 @@ class CameraWorker(threading.Thread):
         self.confirmer = Confirmer(args.min_hits, args.window, args.cooldown)
         self.stats = collections.Counter()
         self.finished = False  # a video file reached its end
+        self.grabber = None
+        self.snapshot_requested = threading.Event()  # set by the manager when an admin presses «Проверить»
+        self.frame_shape = None
+        self.max_face = 0
+        self.garbled = False
 
     def run(self):
         try:
@@ -692,7 +836,7 @@ class CameraWorker(threading.Thread):
                 if active and grabber is None:
                     LOG.info('[%s] lesson window open -> connecting to %s', self.camera_key, src_label)
                     guard = (lambda: self.shared.pins.verify(self.camera_key, self.source)) if self.shared.pins else None
-                    grabber = FrameGrabber(self.source, guard=guard)
+                    grabber = self.grabber = FrameGrabber(self.source, guard=guard)
                     grabber.start()
                     last_frames = 0
                 elif not active and grabber is not None:
@@ -700,12 +844,18 @@ class CameraWorker(threading.Thread):
                     LOG.info('[%s] window closed -> camera released%s', self.camera_key,
                              f'; next at {nxt.astimezone().strftime("%H:%M")}' if nxt else '; no more lessons today')
                     grabber.stop.set()
-                    grabber = None
+                    grabber = self.grabber = None
                 if grabber is not None:
                     frame, frame_time = grabber.latest()
                     if frame is not None and frame_time != last_frame_time:
                         last_frame_time = frame_time
-                        self.process(engine, frame)
+                        self.frame_shape = frame.shape[1::-1]
+                        if self.stats['processed'] % 20 == 0:
+                            self.garbled = frame_garbled(frame)
+                        faces = self.process(engine, frame)
+                        if self.snapshot_requested.is_set():
+                            self.snapshot_requested.clear()
+                            send_snapshot(self.platform, self.camera_key, frame, faces, self.args.min_face)
                     if grabber.is_file and grabber.stop.is_set():
                         LOG.info('[%s] video file finished', self.camera_key)
                         return
@@ -714,11 +864,15 @@ class CameraWorker(threading.Thread):
                     if grabber is not None:
                         frames = grabber.frames - last_frames
                         last_frames = grabber.frames
-                        self.platform.heartbeat(frames > 0, self.heartbeat_stats(now - last_heartbeat, frames))
+                        error = grabber.error or ('Видео искажено: вероятно, включено шифрование потока на регистраторе'
+                                                  if self.garbled else '')
+                        self.platform.heartbeat(frames > 0 and not self.garbled, self.heartbeat_stats(now - last_heartbeat, frames),
+                                                error=error)
                         self.warn_small_faces()
                     else:
                         self.platform.heartbeat(True, {}, idle=True)
                     self.stats.clear()
+                    self.max_face = 0
                     last_heartbeat = now
                     self.platform.flush()
                 sleep = period if grabber is not None else 5.0
@@ -733,6 +887,8 @@ class CameraWorker(threading.Thread):
         self.stats['processed'] += 1
         faces = engine.detect(frame, max_width=args.det_width)
         self.stats['faces'] += len(faces)
+        if len(faces):
+            self.max_face = max(self.max_face, int(faces[:, 2].max()))
         for face in faces:
             if face[2] < args.min_face:
                 self.stats['small_faces'] += 1
@@ -773,6 +929,7 @@ class CameraWorker(threading.Thread):
             cv2.imshow(f'{self.camera_key} (q = quit)', preview)
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 self.stop_event.set()
+        return faces
 
     def maybe_learn(self, code, score, second, frame, face, aligned, live=None):
         """Add a new reference photo only when we are sure who it is AND the view adds information."""
@@ -799,9 +956,13 @@ class CameraWorker(threading.Thread):
     def heartbeat_stats(self, elapsed, frames):
         with self.shared.lock:
             gallery = self.shared.gallery.students
-        return {'frames': frames, 'faces': self.stats['faces'], 'matches': self.stats['matches'],
-                'small_faces': self.stats['small_faces'], 'gallery': gallery,
-                'fps': round(self.stats['processed'] / max(elapsed, 1e-6), 2)}
+        out = {'frames': frames, 'faces': self.stats['faces'], 'matches': self.stats['matches'],
+               'small_faces': self.stats['small_faces'], 'gallery': gallery,
+               'fps': round(self.stats['processed'] / max(elapsed, 1e-6), 2), 'max_face': self.max_face,
+               'garbled': int(self.garbled)}
+        if self.frame_shape:
+            out['width'], out['height'] = int(self.frame_shape[0]), int(self.frame_shape[1])
+        return out
 
     def warn_small_faces(self):
         if self.stats['faces'] > 20 and self.stats['small_faces'] > self.stats['faces'] * 0.5:
@@ -809,16 +970,71 @@ class CameraWorker(threading.Thread):
                         'or move/zoom the camera closer to the desks.', self.camera_key, self.args.min_face)
 
 
+def send_snapshot(platform, camera_key, frame, faces, min_face, extra=None):
+    """Downscaled frame with face boxes (green = big enough for recognition, red = too small), memory-only on the server."""
+    preview = frame.copy()
+    for face in faces:
+        x, y, w, h = face[:4].astype(int)
+        cv2.rectangle(preview, (x, y), (x + w, y + h), (0, 200, 0) if w >= min_face else (0, 0, 255), 3)
+        cv2.putText(preview, f'{w}px', (x, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+    scale = min(1.0, 1280 / preview.shape[1])
+    if scale < 1:
+        preview = cv2.resize(preview, (int(preview.shape[1] * scale), int(preview.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+    ok, jpg = cv2.imencode('.jpg', preview, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    garbled = frame_garbled(frame)
+    info = {'width': int(frame.shape[1]), 'height': int(frame.shape[0]), 'faces': int(len(faces)),
+            'max_face': int(faces[:, 2].max()) if len(faces) else 0, 'garbled': garbled,
+            'error': 'Видео искажено (зелёные кадры): вероятно, включено шифрование потока на регистраторе' if garbled else ''}
+    info.update(extra or {})
+    platform.snapshot(camera_key, jpg.tobytes() if ok else None, info)
+
+
+def probe_camera(platform, camera_key, source, paths, args, seconds=15.0):
+    """One-off check of a camera that is outside its schedule window: connect, read for a few seconds, report."""
+    engine = FaceEngine(paths, det_score=args.det_score)
+    started = time.monotonic()
+    cap = open_capture(int(source) if str(source).isdigit() else source)
+    if not cap.isOpened():
+        platform.snapshot(camera_key, None, {'error': getattr(cap, 'error', '') or 'Не удалось открыть видеопоток (адрес, логин/пароль или сеть)',
+                                             'seconds': round(time.monotonic() - started, 1)})
+        return
+    best, best_faces, frames = None, np.zeros((0, 15), dtype=np.float32), 0
+    try:
+        while time.monotonic() - started < seconds:
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            frames += 1
+            if frames % 5 != 1:
+                continue
+            faces = engine.detect(frame, max_width=args.det_width)
+            if best is None or len(faces) > len(best_faces):
+                best, best_faces = frame, faces
+    finally:
+        cap.release()
+    elapsed = round(time.monotonic() - started, 1)
+    if best is None:
+        platform.snapshot(camera_key, None, {'error': 'Поток открылся, но ни один кадр не декодировался '
+                                                      '(шифрование потока или неподдерживаемый кодек)', 'frames': 0, 'seconds': elapsed})
+        return
+    send_snapshot(platform, camera_key, best, best_faces, args.min_face, {'frames': frames, 'seconds': elapsed})
+
+
+CAMERA_REFRESH = 30.0  # seconds between re-reading the camera list from the panel
+
+
 def load_cameras(args):
-    """Camera list from --config JSON (all cameras of a school) or the single --camera-key/--source pair."""
+    """Camera list from --config JSON (all cameras of a school) or the single --camera-key/--source pair.
+    With --config the "cameras" map is optional: sources are also taken from the panel (Камеры и AI)."""
     if args.config:
         try:
             config = json.loads(Path(args.config).read_text(encoding='utf-8'))
         except (OSError, ValueError) as exc:
             raise SystemExit(f'Cannot read config {args.config}: {exc}')
-        cameras = config.get('cameras')
-        if not isinstance(cameras, dict) or not cameras:
-            raise SystemExit('Config must contain "cameras": {"camera_key": "rtsp://..."}')
+        cameras = config.get('cameras') or {}
+        if not isinstance(cameras, dict):
+            raise SystemExit('Config "cameras" must be {"camera_key": "rtsp://..."}')
+        cameras = {k: v for k, v in cameras.items() if 'USER:PASSWORD@' not in str(v)}  # unfilled template lines
         if config.get('api'):
             args.api = config['api']
         token = os.environ.get('ATTENDANCE_INGEST_TOKEN') or config.get('token')
@@ -868,22 +1084,86 @@ def run(args):
     for key in unknown:
         LOG.warning('[%s] camera_key is not registered for this school in the panel; its events will be rejected', key)
     stop_event = threading.Event()
-    workers = [CameraWorker(key, src, paths, token, shared, schedule, args, stop_event) for key, src in cameras.items()]
-    for w in workers:
-        w.start()
-    LOG.info('Watching %d camera(s): %s%s', len(workers), ', '.join(cameras),
+    file_cameras = cameras          # --config / --source entries win over the panel (explicit local override)
+    use_panel = bool(args.config)   # config mode: camera sources are also managed in the panel, live
+    workers: dict[str, tuple] = {}  # camera_key -> (CameraWorker, source)
+    probes: dict[str, threading.Thread] = {}
+    sources = dict(file_cameras)
+
+    def desired():
+        merged = {}
+        if use_panel:
+            try:
+                merged.update({str(k): str(v) for k, v in control.cameras().items()})
+            except requests.RequestException as exc:
+                LOG.warning('Camera list unavailable (%s); keeping the current cameras', type(exc).__name__)
+                return None
+        merged.update(file_cameras)
+        return merged
+
+    def reconcile(target):
+        for key in list(workers):
+            worker, src = workers[key]
+            if target.get(key) != src:
+                LOG.info('[%s] camera %s in the panel -> thread stopped', key, 'changed' if key in target else 'removed/disabled')
+                worker.stop_event.set()
+                del workers[key]
+        for key, src in target.items():
+            if key not in workers:
+                worker = CameraWorker(key, src, paths, token, shared, schedule, args, threading.Event())
+                worker.start()
+                workers[key] = (worker, src)
+                LOG.info('[%s] camera added: %s', key, redact(src) if not str(src).isdigit() else 'webcam')
+
+    def serve_requests():
+        """«Проверить» pressed in the panel: snapshot from a running camera, or a short one-off probe."""
+        for key in control.requests_pending():
+            entry, src = workers.get(key), sources.get(key)
+            if src is None:
+                control.snapshot(key, None, {'error': 'У камеры не задан источник видео (канал регистратора или RTSP-адрес)'})
+            elif entry and entry[0].grabber is not None:
+                grabber = entry[0].grabber
+                frame, t = grabber.latest()
+                if grabber.error and (frame is None or time.monotonic() - t > 10):
+                    control.snapshot(key, None, {'error': grabber.error})
+                else:
+                    entry[0].snapshot_requested.set()  # sent with the next processed frame
+            elif key not in probes or not probes[key].is_alive():
+                if shared.pins and not shared.pins.verify(key, src):
+                    control.snapshot(key, None, {'error': 'Камера не прошла проверку подлинности (MAC); пароль не отправлен'})
+                    continue
+                probes[key] = threading.Thread(target=probe_camera, daemon=True, name=f'probe-{key}',
+                                               args=(Platform(args.api, token, key), key, src, paths, args))
+                probes[key].start()
+
+    target = desired()
+    sources = target if target is not None else dict(file_cameras)
+    reconcile(sources)
+    LOG.info('Watching %d camera(s): %s%s', len(workers), ', '.join(workers) or '—',
              ' (always on)' if args.always_on else ' (only during lessons)')
-    last_sync = last_sched = time.monotonic()
+    last_sync = last_sched = last_cams = time.monotonic()
     try:
-        while not stop_event.is_set() and not all(w.finished for w in workers):
+        while not stop_event.is_set():
+            if not use_panel and workers and all(w.finished for w, _ in workers.values()):
+                break
             stop_event.wait(5)
             now = time.monotonic()
+            try:
+                serve_requests()
+            except requests.RequestException:
+                pass
             if now - last_sched >= args.schedule_every:
                 try:
                     schedule.update(control.schedule())
                 except requests.RequestException as exc:
                     LOG.warning('Schedule refresh failed: %s', type(exc).__name__)
                 last_sched = now
+            if now - last_cams >= CAMERA_REFRESH:  # cameras added/changed in the panel start within ~30 s
+                target = desired()
+                if target is not None:
+                    sources = target
+                    reconcile(sources)
+                last_cams = now
             if now - last_sync >= args.sync_every:
                 try:
                     sync_gallery(engine, control, shared, args.enroll_min_face)
@@ -894,7 +1174,9 @@ def run(args):
         pass
     finally:
         stop_event.set()
-        for w in workers:
+        for w, _ in workers.values():
+            w.stop_event.set()
+        for w, _ in workers.values():
             w.join(10)
         if args.show:
             cv2.destroyAllWindows()

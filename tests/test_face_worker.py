@@ -184,7 +184,10 @@ class FaceWorkerLogicTest(unittest.TestCase):
                     os.environ['ATTENDANCE_INGEST_TOKEN'] = saved
             self.assertEqual(set(cams), {'room201', 'gate'})
             self.assertEqual((token, args.api), ('cat_x', 'http://10.0.0.2:8080'))
-            cfg.write_text('{"cameras": {}}', encoding='utf-8')
+            # cameras may live only in the panel; unfilled template lines are skipped
+            cfg.write_text('{"token": "cat_x", "cameras": {"kpp": "rtsp://USER:PASSWORD@10.0.0.9:554/x"}}', encoding='utf-8')
+            self.assertEqual(fw.load_cameras(args), ({}, 'cat_x'))
+            cfg.write_text('{"cameras": ["rtsp://x"]}', encoding='utf-8')
             with self.assertRaises(SystemExit):
                 fw.load_cameras(args)
 
