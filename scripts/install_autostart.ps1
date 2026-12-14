@@ -37,12 +37,20 @@ $venvPython = Join-Path $Root ".venv\Scripts\python.exe"
 
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+# Watchdog: every 5 min the scheduler starts the task again if it is not running (IgnoreNew skips it when it is).
+$watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+$trigger = @($logon, $watchdog)
+# No console window: a visible cmd window gets closed by accident and that kills the service (exit 0xC000013A).
+$conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
+function New-HiddenAction([string]$cmdArgs) {
+    New-ScheduledTaskAction -Execute $conhost -Argument "--headless cmd.exe $cmdArgs" -WorkingDirectory $Root
+}
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 
 # --- platform server
 $serverCmd = "/c cd /d `"$Root`" && `"$py`" -3 app.py --port $Port >> `"$LogDir\server.log`" 2>&1"
-$action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $serverCmd -WorkingDirectory $Root
+$action = New-HiddenAction $serverCmd
 Register-ScheduledTask -TaskName $ServerTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 Write-Host "Installed: $ServerTask  ->  http://127.0.0.1:$Port"
 
@@ -56,7 +64,7 @@ if ($WorkerConfig -ne "") {
     if (-not (Test-Path $venvPython)) { throw "AI environment missing. Run: py -3 -m venv .venv; .venv\Scripts\pip install -r requirements-ai.txt" }
     $cfg = (Resolve-Path $WorkerConfig).Path
     $workerCmd = "/c cd /d `"$Root`" && `"$venvPython`" face_worker.py --config `"$cfg`" >> `"$LogDir\worker.log`" 2>&1"
-    $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $workerCmd -WorkingDirectory $Root
+    $action = New-HiddenAction $workerCmd
     Register-ScheduledTask -TaskName $WorkerTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
     Write-Host "Installed: $WorkerTask  (config: $cfg)"
 } else {
