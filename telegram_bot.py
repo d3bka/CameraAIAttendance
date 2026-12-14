@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta
 
 from core import TZ, CAMERA_ONLINE_SECONDS, InputError, NotFound, from_iso, local_today, now_utc
@@ -78,6 +79,80 @@ STATUS_WORD = {
 }
 
 
+# ---------------------------------------------------------------- bot profile (one-click setup)
+# Applied by the superadmin from the panel: name, descriptions, command menu and avatar.
+# '' = default language (Russian); 'uz' = shown to users whose Telegram is in Uzbek.
+PROFILE = {
+    '': {
+        'name': 'CameraAI · Посещаемость',
+        'short_description': 'Уведомления о посещаемости ребёнка: пришёл, опоздал, пропустил урок. '
+                             'Подключение — по ссылке от школы.',
+        'description': '👋 Бот посещаемости CameraAI.\n\n'
+                       'Камеры школы отмечают учеников на уроках, а бот сразу сообщает родителям:\n'
+                       '🟢 пришёл в школу\n🟡 опоздал\n🔴 не отмечен на уроке\n\n'
+                       'Как подключиться: откройте персональную ссылку, которую выдала школа, и нажмите «Старт». '
+                       'Уведомления приходят только о вашем ребёнке.\n\n'
+                       '/status — посещаемость сегодня\n/lang — o‘zbekcha\n/stop — отписаться',
+        'commands': [('start', 'Начать / помощь'), ('status', 'Посещаемость сегодня'),
+                     ('lang', 'Сменить язык: русский / o‘zbekcha'), ('stop', 'Отписаться от уведомлений')],
+        'group_commands': [('link', 'Подключить группу: /link КОД'), ('status', 'Посещаемость сегодня'),
+                           ('stop', 'Отключить группу от уведомлений')],
+    },
+    'uz': {
+        'name': 'CameraAI · Davomat',
+        'short_description': 'Farzandingiz davomati haqida xabarnomalar: keldi, kechikdi, darsni qoldirdi. '
+                             'Maktab bergan havola orqali ulanadi.',
+        'description': '👋 CameraAI davomat boti.\n\n'
+                       'Maktab kameralari o‘quvchilarni darsda qayd etadi, bot esa ota-onaga darhol xabar beradi:\n'
+                       '🟢 maktabga keldi\n🟡 kechikdi\n🔴 darsda qayd etilmadi\n\n'
+                       'Ulanish: maktab bergan shaxsiy havolani oching va «Start» tugmasini bosing. '
+                       'Xabarnomalar faqat farzandingiz haqida keladi.\n\n'
+                       '/status — bugungi davomat\n/lang — русский\n/stop — obunani bekor qilish',
+        'commands': [('start', 'Boshlash / yordam'), ('status', 'Bugungi davomat'),
+                     ('lang', 'Tilni almashtirish: o‘zbekcha / русский'), ('stop', 'Xabarnomalardan voz kechish')],
+        'group_commands': [('link', 'Guruhni ulash: /link KOD'), ('status', 'Bugungi davomat'),
+                           ('stop', 'Guruhni xabarnomalardan uzish')],
+    },
+}
+JPEG_MAGIC = b'\xff\xd8\xff'
+
+
+def _cmds(pairs):
+    return [{'command': c, 'description': d} for c, d in pairs]
+
+
+def setup_profile(api, photo=None):
+    """Apply PROFILE (and a JPEG avatar, if given) to the bot. Returns one result per step;
+    a failed step does not stop the others (e.g. setMyName is rate-limited by Telegram)."""
+    steps = []
+
+    def run(label, method, files=None, **params):
+        try:
+            resp = api.call_multipart(method, files, **params) if files else api.call(method, **params)
+        except ConnectionError:
+            resp = {'ok': False, 'description': 'нет связи с api.telegram.org'}
+        err = '' if resp.get('ok') else str(resp.get('description') or 'ошибка')[:200]
+        retry = (resp.get('parameters') or {}).get('retry_after')
+        if retry:
+            err += f' (повторить через {int(retry) // 60 or 1} мин)'
+        steps.append({'step': label, 'ok': bool(resp.get('ok')), 'error': err})
+
+    for lang, p in PROFILE.items():
+        tag = f' [{lang}]' if lang else ' [ru]'
+        code = lang or None
+        run('Имя' + tag, 'setMyName', name=p['name'], language_code=code)
+        run('Описание' + tag, 'setMyDescription', description=p['description'], language_code=code)
+        run('Короткое описание' + tag, 'setMyShortDescription', short_description=p['short_description'], language_code=code)
+        run('Команды (личные чаты)' + tag, 'setMyCommands', commands=_cmds(p['commands']),
+            scope={'type': 'default'}, language_code=code)
+        run('Команды (группы)' + tag, 'setMyCommands', commands=_cmds(p['group_commands']),
+            scope={'type': 'all_group_chats'}, language_code=code)
+    if photo:
+        run('Аватар', 'setMyProfilePhoto', files={'avatar': ('avatar.jpg', photo, 'image/jpeg')},
+            photo={'type': 'static', 'photo': 'attach://avatar'})
+    return steps
+
+
 def t(lang, key, **kw):
     return TEXT.get(lang, TEXT['ru'])[key].format(**kw)
 
@@ -94,6 +169,26 @@ class TelegramAPI:
         data = urllib.parse.urlencode({k: (json.dumps(v) if isinstance(v, (dict, list)) else v)
                                        for k, v in params.items() if v is not None}).encode()
         req = urllib.request.Request(self._base + method, data=data)
+        return self._send(req, http_timeout)
+
+    def call_multipart(self, method, files, http_timeout=60, **params):
+        """POST multipart/form-data; files = {field: (filename, bytes, content_type)}."""
+        boundary = 'cam' + uuid.uuid4().hex
+        parts = []
+        for k, v in params.items():
+            if v is None:
+                continue
+            v = json.dumps(v) if isinstance(v, (dict, list)) else str(v)
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'.encode() + v.encode() + b'\r\n')
+        for field, (fname, data, ctype) in (files or {}).items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{fname}"\r\n'
+                         f'Content-Type: {ctype}\r\n\r\n'.encode() + data + b'\r\n')
+        body = b''.join(parts) + f'--{boundary}--\r\n'.encode()
+        req = urllib.request.Request(self._base + method, data=body,
+                                     headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+        return self._send(req, http_timeout)
+
+    def _send(self, req, http_timeout):
         try:
             with urllib.request.urlopen(req, timeout=http_timeout) as resp:
                 body = json.loads(resp.read())

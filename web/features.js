@@ -463,6 +463,68 @@ async function parentLink(s) {
   } catch (e) { toast(e.message, true); }
 }
 
+/* Bot avatar: the CameraAI logo drawn on a canvas (no image files needed), or the admin's own picture,
+   centre-cropped to a 640×640 JPG — the only format Telegram accepts for a bot photo. */
+function drawDefaultAvatar(size = 640) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, size, size);
+  grad.addColorStop(0, '#266fc2'); grad.addColorStop(1, '#28e6b3');
+  g.fillStyle = grad; g.fillRect(0, 0, size, size);
+  g.strokeStyle = '#fff'; g.fillStyle = '#fff'; g.lineWidth = size * 0.055;
+  g.beginPath(); g.arc(size / 2, size / 2, size * 0.27, 0, Math.PI * 2); g.stroke();
+  g.beginPath(); g.arc(size / 2, size / 2, size * 0.12, 0, Math.PI * 2); g.fill();
+  return c;
+}
+
+async function squareJpeg(source, size = 640) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, size, size);  // transparent PNG -> white, JPG has no alpha
+  const w = source.width, hgt = source.height, side = Math.min(w, hgt);
+  g.drawImage(source, (w - side) / 2, (hgt - side) / 2, side, side, 0, 0, size, size);
+  const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.9));
+  const dataUrl = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result)); fr.onerror = rej; fr.readAsDataURL(blob); });
+  return dataUrl;
+}
+
+function botProfilePanel(st) {
+  let avatar = null;  // data:image/jpeg;base64,...
+  const img = h('img', { alt: 'аватар бота', class: 'bot-avatar' });
+  const useDefault = async () => { avatar = await squareJpeg(drawDefaultAvatar()); img.src = avatar; };
+  useDefault();
+  const file = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: async () => {
+    const f = file.files[0]; if (!f) return;
+    try { avatar = await squareJpeg(await createImageBitmap(f)); img.src = avatar; }
+    catch { toast('Не удалось открыть картинку', true); }
+    file.value = '';
+  } });
+  const keepPhoto = h('input', { type: 'checkbox' });
+  const out = h('div');
+  const run = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    if (!await confirmDialog('Настроить бота: имя, описания, меню команд (RU и UZ)' + (keepPhoto.checked ? '' : ' и аватар') + '?')) return;
+    run.disabled = true; run.textContent = 'Настраиваю…';
+    try {
+      const r = await api('/api/telegram/setup', 'POST', keepPhoto.checked ? {} : { photo_base64: avatar });
+      out.replaceChildren(h('ul', { class: 'steps' }, ...r.steps.map(s => h('li', {}, (s.ok ? '✅ ' : '❌ ') + s.step + (s.ok ? '' : ' — ' + s.error)))),
+        h('p', { class: 'hint' }, r.ok ? `Готово. Откройте @${r.username} в Telegram — изменения видны сразу (иногда после перезапуска чата).`
+          : 'Часть шагов не прошла. Имя Telegram разрешает менять редко — повторите позже, остальное уже применено.'));
+      toast(r.ok ? 'Бот настроен' : 'Бот настроен частично', !r.ok);
+    } catch (e) { out.replaceChildren(h('div', { class: 'form-error' }, e.message)); }
+    finally { run.disabled = false; run.textContent = '⚙ Настроить бота одной кнопкой'; }
+  } }, '⚙ Настроить бота одной кнопкой');
+  return panel(h('div', { class: 'panel-title-row' }, h('h2', {}, 'Профиль бота'),
+      st.profile_at ? tag('настроен ' + fmtDateTime(st.profile_at), 'good') : tag('не настроен', 'dim')),
+    h('p', { class: 'hint' }, 'Одна кнопка заполнит профиль бота на русском и узбекском: имя «CameraAI · Посещаемость», описание и короткое описание (что видит родитель до нажатия «Старт»), меню команд /start /status /lang /stop, команды для групп (/link) и аватар.'),
+    h('div', { class: 'toolbar wrap' }, img,
+      h('button', { class: 'btn secondary', type: 'button', onclick: () => file.click() }, 'Своя картинка…'),
+      h('button', { class: 'btn secondary', type: 'button', onclick: useDefault }, 'Логотип CameraAI'), file),
+    h('label', { class: 'checkbox-row' }, keepPhoto, 'Не менять аватар'),
+    h('div', { class: 'toolbar wrap' }, run), out);
+}
+
 NAV.splice(2, 0, ['telegram', '✈', 'Telegram', 'super']);
 pages.telegram = async () => {
   const st = await api('/api/telegram');
@@ -488,6 +550,7 @@ pages.telegram = async () => {
       st.last_error ? h('div', { class: 'alert bad' }, st.last_error) : null,
       st.token_present ? null : h('div', { class: 'alert warn' }, 'На сервере нет токена: создайте бота у @BotFather и впишите его в .env на сервере (ATTENDANCE_TELEGRAM_TOKEN=...) и перезапустите сервис.'),
       h('div', { class: 'toolbar wrap' }, st.token_present ? check : null, st.enabled ? disable : null), out),
+    st.token_present ? botProfilePanel(st) : null,
     panel('Что получает каждый', h('ul', { class: 'steps' },
       h('li', {}, 'Родитель: «пришёл в школу в 08:03», «опоздал», «не отмечен на 1-м уроке», «был в школе, но пропустил урок».'),
       h('li', {}, 'Администратор и группа школы: «камера каб. 201 не работает во время урока — отметьте вручную».'),

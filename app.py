@@ -32,7 +32,7 @@ import nvr
 import summaries
 import telegram_bot
 import updates
-from core import Forbidden, InputError, NotFound, Store, local_today, TZ_NAME
+from core import Forbidden, InputError, NotFound, Store, iso, local_today, now_utc, TZ_NAME
 
 ROOT = Path(__file__).resolve().parent
 MAX_BODY = 64 * 1024
@@ -827,7 +827,8 @@ def telegram_status(h):
     return {'enabled': bool(h.server.store.get_setting('telegram_enabled')),
             'username': h.server.store.get_setting('telegram_bot_username'),
             'status': bot.status if bot else 'disabled', 'last_error': bot.last_error if bot else '',
-            'token_present': bool(_token_loader(h))}
+            'token_present': bool(_token_loader(h)),
+            'profile_at': h.server.store.get_setting('telegram_profile_at') or None}
 
 
 @route('POST', r'/api/telegram', 'super')
@@ -856,6 +857,33 @@ def telegram_control(h):
         if bot:
             bot.api = None  # re-initialise with the confirmed bot
     return {'username': username, 'name': me['result'].get('first_name'), 'enabled': action == 'enable'}
+
+
+@route('POST', r'/api/telegram/setup', 'super', limit=MAX_UPLOAD_BODY)
+def telegram_setup(h):
+    """One-click bot profile: name, descriptions, command menu (RU + UZ) and avatar."""
+    token = _token_loader(h)
+    if not token:
+        raise InputError('Нет токена: укажите ATTENDANCE_TELEGRAM_TOKEN в .env на сервере (или data/telegram_token.txt)')
+    photo = None
+    data = h.body.get('photo_base64')
+    if data:
+        try:
+            photo = base64.b64decode(data.split(',', 1)[-1] if data.startswith('data:') else data, validate=True)
+        except (binascii.Error, ValueError):
+            raise InputError('Аватар: некорректные данные') from None
+        if not photo.startswith(telegram_bot.JPEG_MAGIC) or len(photo) > 4 * 1024 * 1024:
+            raise InputError('Аватар должен быть JPG не больше 4 МБ')
+    api = telegram_bot.TelegramAPI(token)
+    try:
+        me = api.call('getMe')
+    except ConnectionError:
+        raise InputError('Нет связи с api.telegram.org') from None
+    if not me.get('ok'):
+        raise InputError('Telegram отклонил токен: ' + str(me.get('description', ''))[:120])
+    steps = telegram_bot.setup_profile(api, photo)
+    h.server.store.set_setting('telegram_profile_at', iso(now_utc()), h.actor())
+    return {'username': me['result']['username'], 'steps': steps, 'ok': all(s['ok'] for s in steps)}
 
 
 @route('POST', r'/api/telegram/staff-link', 'session')
