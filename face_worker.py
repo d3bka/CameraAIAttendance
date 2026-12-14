@@ -660,7 +660,20 @@ class Platform:
         return self.get_json('/api/worker/cameras').get('cameras', {})
 
     def requests_pending(self):
-        return self.get_json('/api/worker/requests').get('snapshot', [])
+        """{'snapshot': [camera_key], 'live': {camera_key: 'small'|'large'}} the panel is waiting for."""
+        data = self.get_json('/api/worker/requests')
+        return {'snapshot': data.get('snapshot', []), 'live': data.get('live', {})}
+
+    def live_frame(self, camera_key, jpeg_bytes):
+        """One live-view frame (kept in server memory for seconds, never stored). False = nobody watches any more."""
+        try:
+            r = self.session.post(self.api + '/api/worker/live', data=jpeg_bytes, timeout=10,
+                                  headers={'Content-Type': 'image/jpeg', 'X-Camera-Key': camera_key})
+            if r.status_code != 200:
+                return False
+            return bool(r.json().get('continue'))
+        except (requests.RequestException, ValueError):
+            return False
 
     def snapshot(self, camera_key, jpeg_bytes, info):
         payload = {'camera_key': camera_key, **info}
@@ -800,14 +813,48 @@ class Schedule:
         return min(upcoming) if upcoming else None
 
 
+LIVE_HOLD = 15.0  # seconds a live-view request keeps the camera open (the panel repeats it every ~10 s)
+LIVE_PROFILES = {'small': (640, 60, 1.0), 'large': (1280, 70, 0.5)}  # max width, JPEG quality, seconds between frames
+
+
+class LiveSender(threading.Thread):
+    """Streams ~1-2 fps JPEGs of one camera to the panel while somebody is watching (no recording anywhere)."""
+
+    def __init__(self, worker):
+        super().__init__(daemon=True, name=f'live-{worker.camera_key}')
+        self.worker = worker
+        self.platform = Platform(worker.args.api, worker.token, worker.camera_key)  # own HTTP session for this thread
+
+    def run(self):
+        w, last_t = self.worker, 0.0
+        while not w.stop_event.is_set() and time.monotonic() < w.live_until:
+            width, quality, interval = LIVE_PROFILES.get(w.live_size, LIVE_PROFILES['small'])
+            started = time.monotonic()
+            grabber = w.grabber
+            frame, t = grabber.latest() if grabber is not None else (None, 0.0)
+            if frame is not None and t != last_t:
+                last_t = t
+                scale = min(1.0, width / frame.shape[1])
+                if scale < 1:
+                    frame = cv2.resize(frame, (int(frame.shape[1] * scale), int(frame.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+                ok, jpg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+                if ok and not self.platform.live_frame(w.camera_key, jpg.tobytes()):
+                    w.live_until = 0.0  # the viewer closed the page
+                    break
+            w.stop_event.wait(max(0.05, interval - (time.monotonic() - started)))
+
+
 class CameraWorker(threading.Thread):
-    """Watches one camera: connects only inside its schedule window, recognises, reports, heartbeats."""
+    """Watches one camera: connects only inside its schedule window, recognises, reports, heartbeats.
+    Outside the window it may also be opened for the panel's live view (then without recognition)."""
 
     def __init__(self, camera_key, source, paths, token, shared, schedule, args, stop_event):
         super().__init__(daemon=True, name=f'cam-{camera_key}')
         self.camera_key, self.source, self.paths = camera_key, source, paths
         self.shared, self.schedule, self.args, self.stop_event = shared, schedule, args, stop_event
         self.platform = Platform(args.api, token, camera_key)
+        self.token = token
+        self.live_until, self.live_size, self.live_sender = 0.0, 'small', None
         self.confirmer = Confirmer(args.min_hits, args.window, args.cooldown)
         self.stats = collections.Counter()
         self.finished = False  # a video file reached its end
@@ -816,6 +863,10 @@ class CameraWorker(threading.Thread):
         self.frame_shape = None
         self.max_face = 0
         self.garbled = False
+
+    def request_live(self, size):
+        self.live_size = size if size in LIVE_PROFILES else 'small'
+        self.live_until = time.monotonic() + LIVE_HOLD
 
     def run(self):
         try:
@@ -836,14 +887,16 @@ class CameraWorker(threading.Thread):
         try:
             while not self.stop_event.is_set():
                 loop_start = time.monotonic()
-                active = self.schedule.active(self.camera_key)
-                if active and grabber is None:
-                    LOG.info('[%s] lesson window open -> connecting to %s', self.camera_key, src_label)
+                active = self.schedule.active(self.camera_key)  # recognition window
+                live = time.monotonic() < self.live_until          # somebody watches it in the panel
+                if (active or live) and grabber is None:
+                    LOG.info('[%s] %s -> connecting to %s', self.camera_key, 'lesson window open' if active else 'live view',
+                             src_label)
                     guard = (lambda: self.shared.pins.verify(self.camera_key, self.source)) if self.shared.pins else None
                     grabber = self.grabber = FrameGrabber(self.source, guard=guard)
                     grabber.start()
                     last_frames = 0
-                elif not active and grabber is not None:
+                elif not active and not live and grabber is not None:
                     nxt = self.schedule.next_start(self.camera_key)
                     LOG.info('[%s] window closed -> camera released%s', self.camera_key,
                              f'; next at {nxt.astimezone().strftime("%H:%M")}' if nxt else '; no more lessons today')
@@ -856,16 +909,22 @@ class CameraWorker(threading.Thread):
                         self.frame_shape = frame.shape[1::-1]
                         if self.stats['processed'] % 20 == 0:
                             self.garbled = frame_garbled(frame)
-                        faces = self.process(engine, frame)
+                        if active:
+                            faces = self.process(engine, frame)
+                        elif self.snapshot_requested.is_set():
+                            faces = engine.detect(frame, max_width=args.det_width)
                         if self.snapshot_requested.is_set():
                             self.snapshot_requested.clear()
                             send_snapshot(self.platform, self.camera_key, frame, faces, self.args.min_face)
+                    if live and (self.live_sender is None or not self.live_sender.is_alive()):
+                        self.live_sender = LiveSender(self)
+                        self.live_sender.start()
                     if grabber.is_file and grabber.stop.is_set():
                         LOG.info('[%s] video file finished', self.camera_key)
                         return
                 now = time.monotonic()
                 if now - last_heartbeat >= 60:
-                    if grabber is not None:
+                    if grabber is not None and active:
                         frames = grabber.frames - last_frames
                         last_frames = grabber.frames
                         error = grabber.error or ('Видео искажено: вероятно, включено шифрование потока на регистраторе'
@@ -873,7 +932,9 @@ class CameraWorker(threading.Thread):
                         self.platform.heartbeat(frames > 0 and not self.garbled, self.heartbeat_stats(now - last_heartbeat, frames),
                                                 error=error)
                         self.warn_small_faces()
-                    else:
+                    else:  # outside the window (live view alone does not count as watching the lesson)
+                        if grabber is not None:
+                            last_frames = grabber.frames
                         self.platform.heartbeat(True, {}, idle=True)
                     self.stats.clear()
                     self.max_face = 0
@@ -1121,7 +1182,12 @@ def run(args):
 
     def serve_requests():
         """«Проверить» pressed in the panel: snapshot from a running camera, or a short one-off probe."""
-        for key in control.requests_pending():
+        pending = control.requests_pending()
+        for key, size in pending['live'].items():
+            entry = workers.get(key)
+            if entry is not None:
+                entry[0].request_live(size)
+        for key in pending['snapshot']:
             entry, src = workers.get(key), sources.get(key)
             if src is None:
                 control.snapshot(key, None, {'error': 'У камеры не задан источник видео (канал регистратора или RTSP-адрес)'})

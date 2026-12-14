@@ -27,12 +27,14 @@ import envfile
 
 envfile.load()  # .env must be applied before core reads ATTENDANCE_TZ at import
 
+import billing
 import imports
 import nvr
+import staff_import
 import summaries
 import telegram_bot
 import updates
-from core import Forbidden, InputError, NotFound, Store, local_today, TZ_NAME
+from core import Forbidden, InputError, NotFound, Store, local_today, subscription, TZ_NAME
 
 ROOT = Path(__file__).resolve().parent
 MAX_BODY = 64 * 1024
@@ -42,7 +44,8 @@ SESSION_COOKIE = 'cat_sid'
 LOG = logging.getLogger('attendance')
 
 STATIC = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/features.js': 'features.js',
-          '/staff.js': 'staff.js', '/updates.js': 'updates.js', '/cameras.js': 'cameras.js', '/style.css': 'style.css'}
+          '/staff.js': 'staff.js', '/updates.js': 'updates.js', '/cameras.js': 'cameras.js', '/platform.js': 'platform.js',
+          '/live.js': 'live.js', '/style.css': 'style.css'}
 CONTENT_TYPES = {'html': 'text/html; charset=utf-8', 'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8'}
 PAGE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
             "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
@@ -89,20 +92,23 @@ class ApiServer(ThreadingHTTPServer):
         self.throttle = LoginThrottle()
         self.form_throttle = LoginThrottle(limit=5, window=3600)
         self.summary_throttle = LoginThrottle(limit=10, window=3600)
+        self.message_throttle = LoginThrottle(limit=30, window=3600)
+        self.live_audit = {}
         super().__init__(address, Handler)
 
 
 ROUTES = []
 
 
-def route(method, pattern, auth, limit=None, raw=False):
+def route(method, pattern, auth, limit=None, raw=False, always=False):
     """auth: public | session | super | staff | admin | token.
-    staff/admin routes start with /api/s/<sid>/ and are restricted to that school.
-    limit: max request body; raw=True passes the body as bytes (file uploads) instead of JSON."""
+    staff/admin routes start with /api/s/<sid>/ and are restricted to that school (a superadmin needs a support session).
+    limit: max request body; raw=True passes the body as bytes (file uploads) instead of JSON.
+    always=True: allowed even when the client's subscription made the cabinet read-only."""
     regex = re.compile('^' + pattern + '$')
 
     def wrap(fn):
-        ROUTES.append((method, regex, auth, fn, {'limit': limit, 'raw': raw}))
+        ROUTES.append((method, regex, auth, fn, {'limit': limit, 'raw': raw, 'always': always}))
         return fn
     return wrap
 
@@ -116,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # Request lines only; tokens travel in headers/cookies and are never logged.
         line = fmt % args
-        if ('/api/worker/requests ' in line or '/api/worker/cameras ' in line) and '" 200 ' in line:
+        if any(p in line for p in ('/api/worker/requests ', '/api/worker/cameras ', '/api/worker/live ', '/live.jpg?', '/live ')) and '" 200 ' in line:
             return  # polled every few seconds by the AI worker: successful polls would flood the log
         LOG.info('%s %s', self.client_ip(), line)
 
@@ -251,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
                     allowed = True
                     continue
                 args = [int(g) for g in match.groups()]
-                if not self.authorize(auth, method, args):
+                if not self.authorize(auth, method, args, opts):
                     return
                 limit = opts['limit'] or (MAX_UPLOAD_BODY if path.endswith('/photos') and method == 'POST' else MAX_BODY)
                 self.body = self.read_body(limit, opts['raw']) if method in ('POST', 'PUT') else {}
@@ -271,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 return
 
-    def authorize(self, auth, method, args):
+    def authorize(self, auth, method, args, opts=None):
         self.user = None
         self.token_sid = None
         if auth == 'public':
@@ -294,6 +300,12 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         self.user = user
         role = user['role']
+        if (role != 'superadmin' and method in ('POST', 'PUT', 'DELETE') and not (opts or {}).get('always')
+                and subscription(user)['read_only']):
+            self.respond(402, {'error': 'Подписка закончилась: кабинет работает в режиме только чтения. '
+                                        'Камеры продолжают отмечать посещаемость — после продления всё сразу заработает.',
+                               'read_only': True})
+            return False
         if auth == 'session':
             return True
         if auth == 'super':
@@ -303,7 +315,13 @@ class Handler(BaseHTTPRequestHandler):
             return True
         # staff/admin: first path arg is the school id
         sid = args[0]
-        if role != 'superadmin' and user['school_id'] != sid:
+        if role == 'superadmin':
+            # the platform owner does not browse clients' pupils, photos and journals; support sessions are audited
+            if user.get('support_school_id') != sid:
+                self.respond(403, {'error': 'Данные клиента закрыты. Откройте кабинет кнопкой «Поддержка» в разделе «Клиенты».',
+                                   'support_required': True})
+                return False
+        elif user['school_id'] != sid:
             self.respond(404, {'error': 'Школа не найдена'})
             return False
         if auth == 'admin' and role not in ('superadmin', 'school_admin'):
@@ -335,14 +353,19 @@ def login(h: Handler):
               {'Set-Cookie': h.session_cookie(token, 12 * 3600)})
 
 
-@route('POST', r'/api/logout', 'session')
+@route('POST', r'/api/logout', 'session', always=True)
 def logout(h: Handler):
     h.server.store.delete_session(h.cookie_token())
     h.respond(200, {'ok': True}, {'Set-Cookie': h.session_cookie('', 0)})
 
 
 def _me(user):
-    return {k: user.get(k) for k in ('id', 'username', 'full_name', 'role', 'school_id', 'school_name')}
+    out = {k: user.get(k) for k in ('id', 'username', 'full_name', 'role', 'school_id', 'school_name', 'client_kind')}
+    if user.get('school_id'):
+        out['subscription'] = subscription(user)
+    if user.get('support_school_id'):
+        out['support'] = {'school_id': user['support_school_id'], 'until': user['support_until']}
+    return out
 
 
 @route('GET', r'/api/me', 'public')
@@ -350,10 +373,17 @@ def me(h: Handler):
     user = h.server.store.session_user(h.cookie_token())
     if user is None:
         return {'user': None}
-    return {'user': _me(user), 'csrf': user['csrf'], 'timezone': TZ_NAME, 'today': local_today()}
+    data = {'user': _me(user), 'csrf': user['csrf'], 'timezone': TZ_NAME, 'today': local_today()}
+    store = h.server.store
+    data['bot'] = store.get_setting('telegram_bot_username') if store.get_setting('telegram_enabled') == '1' else None
+    if user.get('support_school_id'):
+        school = h.server.store.get_school(user['support_school_id'])
+        data['user']['support'].update(school_name=school['name'], client_kind=school['client_kind'],
+                                       subscription=subscription(school))
+    return data
 
 
-@route('POST', r'/api/me/password', 'session')
+@route('POST', r'/api/me/password', 'session', always=True)
 def change_password(h: Handler):
     h.server.store.change_own_password(h.user['id'], h.body.get('old_password'), h.body.get('new_password'))
     h.respond(200, {'ok': True, 'relogin': True}, {'Set-Cookie': h.session_cookie('', 0)})
@@ -858,7 +888,7 @@ def telegram_control(h):
     return {'username': username, 'name': me['result'].get('first_name'), 'enabled': action == 'enable'}
 
 
-@route('POST', r'/api/telegram/staff-link', 'session')
+@route('POST', r'/api/telegram/staff-link', 'session', always=True)
 def telegram_staff_link(h):
     username = _bot_username(h)
     code = h.server.store.tg_staff_code(h.user, h.body.get('school_id'))
@@ -926,6 +956,129 @@ def telegram_subscribers(h, sid):
     return data
 
 
+# ============================================================== superadmin: clients, payments, server, support
+@route('GET', r'/api/clients', 'super')
+def clients_dashboard(h):
+    return billing.dashboard(h.server.store)
+
+
+@route('POST', r'/api/clients', 'super')
+def client_create(h):
+    return billing.create_client(h.server.store, h.body, h.actor())
+
+
+@route('PUT', r'/api/clients/(\d{1,9})', 'super')
+def client_update(h, sid):
+    return billing.update_client(h.server.store, sid, h.body, h.actor())
+
+
+@route('POST', r'/api/clients/(\d{1,9})/payments', 'super')
+def client_payment(h, sid):
+    return billing.add_payment(h.server.store, sid, h.body, h.actor())
+
+
+@route('GET', r'/api/payments', 'super')
+def payments(h):
+    return {'payments': billing.list_payments(h.server.store, h.query_int('client_id'))}
+
+
+@route('DELETE', r'/api/payments/(\d{1,9})', 'super')
+def payment_delete(h, pid):
+    return billing.delete_payment(h.server.store, pid, h.actor())
+
+
+@route('GET', r'/api/platform/health', 'super')
+def platform_health(h):
+    return billing.health(h.server.store, getattr(h.server, 'bot', None), updates.installed())
+
+
+@route('POST', r'/api/support/(\d{1,9})', 'super')
+def support_open(h, sid):
+    return h.server.store.set_support(h.cookie_token(), sid, h.actor())
+
+
+@route('DELETE', r'/api/support', 'super')
+def support_close(h):
+    return h.server.store.set_support(h.cookie_token(), None, h.actor())
+
+
+# ============================================================== client: live view, messages to people, staff import
+@route('POST', r'/api/s/(\d{1,9})/live', 'admin')
+def live_request(h, sid):
+    seen = h.server.live_audit
+    key = (h.user['id'], sid)
+    if time.monotonic() - seen.get(key, -1e9) > 1800:  # audit a viewing session, not every keep-alive
+        seen[key] = time.monotonic()
+        with h.server.store.connect() as db:
+            h.server.store._audit(db, h.actor(), sid, 'camera.live', f"камеры: {h.body.get('camera_ids')}"[:200])
+    return h.server.store.live_request(sid, h.body.get('camera_ids'), h.body.get('size'))
+
+
+@route('GET', r'/api/s/(\d{1,9})/cameras/(\d{1,9})/live\.jpg', 'admin')
+def live_image(h, sid, cam):
+    frame = h.server.store.live_frame(sid, cam)
+    if frame is None:
+        raise NotFound('Кадра пока нет')
+    h.send_bytes(frame['image'], 'image/jpeg', csp="default-src 'none'", cache='private, no-store')
+
+
+@route('POST', r'/api/s/(\d{1,9})/messages', 'admin')
+def people_message(h, sid):
+    """Telegram message from the administration to chosen people (e.g. latecomers): employees get it themselves,
+    for pupils it goes to their parents."""
+    text = str(h.body.get('text') or '').strip()
+    if not 1 <= len(text) <= 1000:
+        raise InputError('Текст сообщения: от 1 до 1000 символов')
+    ids = h.body.get('person_ids')
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 300:
+        raise InputError('Выберите получателей (не больше 300)')
+    if h.server.message_throttle.blocked(f'msg:{sid}'):
+        raise InputError('Не больше 30 рассылок в час — попробуйте позже')
+    bot = getattr(h.server, 'bot', None)
+    if bot is None or bot.status != 'running':
+        raise InputError('Telegram-бот платформы сейчас не работает — сообщение не отправлено')
+    store = h.server.store
+    school = store.get_school(sid)
+    people = store.people_by_ids(sid, ids)
+    chats = store.tg_person_chats(sid, [p['id'] for p in people])
+    messages, reached, missing = [], 0, []
+    for p in people:
+        targets = list(dict.fromkeys(chats.get(p['id'], [])))
+        if not targets:
+            missing.append(p['full_name'])
+            continue
+        reached += 1
+        for chat, lang in targets:
+            key = 'message' if p['is_staff'] else 'message_parent'
+            messages.append((chat, telegram_bot.t(lang, key, school=school['name'], name=p['full_name'], text=text)))
+    if messages:
+        h.server.message_throttle.fail(f'msg:{sid}')
+        bot.enqueue(messages)
+    with store.connect() as db:
+        store._audit(db, h.actor(), sid, 'telegram.message', f'{reached} получателей: {text[:80]}')
+    return {'reached': reached, 'chats': len(messages), 'without_telegram': missing}
+
+
+@route('POST', r'/api/s/(\d{1,9})/staff/(\d{1,9})/telegram-link', 'admin')
+def staff_self_link(h, sid, pid):
+    username = _bot_username(h)
+    return {'url': f'https://t.me/{username}?start={h.server.store.tg_self_code(sid, pid, h.actor())}'}
+
+
+@route('POST', r'/api/s/(\d{1,9})/import/staff', 'admin', limit=staff_import.MAX_BODY)
+def import_staff(h, sid):
+    rows, errors = staff_import.parse(str(h.body.get('filename', '')), _decode_upload(h))
+    result = staff_import.apply(h.server.store, sid, rows, h.actor(), dry_run=h.body.get('dry_run', True) is not False,
+                                consent=h.body.get('consent_confirmed') is True)
+    result['errors'] = errors + result['errors']
+    return result
+
+
+@route('GET', r'/api/import/staff-template.csv', 'session')
+def staff_template(h):
+    h.send_bytes(staff_import.TEMPLATE_CSV.encode('utf-8'), 'text/csv; charset=utf-8', csp="default-src 'none'")
+
+
 # ============================================================== devices / AI worker (school token)
 @route('GET', r'/api/health', 'public')
 def health(h):
@@ -959,7 +1112,16 @@ def worker_cameras(h):
 
 @route('GET', r'/api/worker/requests', 'token')
 def worker_requests(h):
-    return {'snapshot': h.server.store.pending_snapshot_requests(h.token_sid)}
+    return {'snapshot': h.server.store.pending_snapshot_requests(h.token_sid),
+            'live': h.server.store.live_requests(h.token_sid)}
+
+
+@route('POST', r'/api/worker/live', 'token', limit=1024 * 1024, raw=True)
+def worker_live(h):
+    """One live-view JPEG from the worker; the answer tells it whether anyone is still watching."""
+    if h.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'image/jpeg':
+        raise InputError('Ожидается image/jpeg')
+    return h.server.store.store_live_frame(h.token_sid, h.headers.get('X-Camera-Key', ''), h.body)
 
 
 @route('POST', r'/api/worker/snapshot', 'token', limit=4 * 1024 * 1024)

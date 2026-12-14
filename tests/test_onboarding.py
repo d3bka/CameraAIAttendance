@@ -263,6 +263,7 @@ class HttpOnboardingTest(unittest.TestCase):
 
     def test_import_endpoints(self):
         auth = self.login()
+        self.assertEqual(self.req(f'/api/support/{self.sid}', 'POST', {}, auth)[0], 200)
         csv_data = base64.b64encode('фио;класс;код\nИванов Иван;3-В;Z1\n'.encode()).decode()
         st, _, body = self.req(f'/api/s/{self.sid}/import/students', 'POST', {'filename': 'a.csv', 'data_base64': csv_data,
                                                                              'dry_run': False, 'consent_confirmed': True}, auth)

@@ -71,11 +71,29 @@ class CameraSourceTests(unittest.TestCase):
         with self.assertRaises(InputError):
             self.store.create_nvr(self.a, {'name': 'bad', 'host': 'http://x/', 'password': 'x'})
 
-    def test_disabled_and_observe_cameras_are_not_streamed(self):
+    def test_disabled_cameras_are_not_streamed_observe_only_for_live_view(self):
         cid = self.cam('kpp', source_type='nvr', nvr_id=self.nvr, nvr_channel=1)
         self.cam('watch', source_type='nvr', nvr_id=self.nvr, nvr_channel=2, kind='observe')
         self.store.update_camera(self.a, cid, {'enabled': False})
-        self.assertEqual(self.store.worker_cameras(self.a)['cameras'], {})
+        self.assertEqual(list(self.store.worker_cameras(self.a)['cameras']), ['watch'])  # observe: live view, no recognition
+
+    def test_live_view_flow(self):
+        cid = self.cam('kpp')
+        other = self.store.create_camera(self.b, {'camera_key': 'x', 'name': 'x', 'room': '1', 'kind': 'entry'})['id']
+        self.assertEqual(self.store.store_live_frame(self.a, 'kpp', JPEG), {'continue': False})   # nobody watches
+        self.assertIsNone(self.store.live_frame(self.a, cid))
+        out = self.store.live_request(self.a, [cid, other], 'large')
+        self.assertEqual([c['id'] for c in out['cameras']], [cid])                              # foreign camera ignored
+        self.assertEqual(self.store.live_requests(self.a), {'kpp': 'large'})
+        self.assertEqual(self.store.live_requests(self.b), {})
+        self.assertEqual(self.store.store_live_frame(self.a, 'kpp', JPEG), {'continue': True})
+        self.assertEqual(self.store.live_frame(self.a, cid)['image'], JPEG)
+        with self.assertRaises(InputError):
+            self.store.store_live_frame(self.a, 'kpp', b'<html>')
+        with self.assertRaises(NotFound):
+            self.store.live_frame(self.b, cid)
+        with self.assertRaises(InputError):
+            self.store.live_request(self.a, [], 'small')
 
     def test_delete_nvr_detaches_cameras(self):
         cid = self.cam('kpp', source_type='nvr', nvr_id=self.nvr, nvr_channel=1)

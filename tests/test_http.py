@@ -64,6 +64,27 @@ class HttpTest(unittest.TestCase):
         cookie = headers['set-cookie'].split(';')[0]
         return {'Cookie': cookie, 'X-CSRF-Token': json.loads(body)['csrf']}, headers['set-cookie']
 
+    def support(self, auth, sid):
+        status, _, body = self.request(f'/api/support/{sid}', 'POST', {}, auth)
+        self.assertEqual(status, 200, body)
+
+    def test_superadmin_sees_client_data_only_in_support_mode(self):
+        auth, _ = self.login('root', 'test-fixture-pass-1')
+        status, _, body = self.request(f'/api/s/{self.a}/students', headers=auth)
+        self.assertEqual(status, 403)
+        self.assertTrue(json.loads(body)['support_required'])
+        self.support(auth, self.a)
+        self.assertEqual(self.request(f'/api/s/{self.a}/students', headers=auth)[0], 200)
+        self.assertEqual(self.request(f'/api/s/{self.b}/students', headers=auth)[0], 403)   # only the opened client
+        me = json.loads(self.request('/api/me', headers=auth)[2])
+        self.assertEqual((me['user']['support']['school_id'], me['user']['support']['school_name']), (self.a, 'A'))
+        self.assertTrue(any(a['action'] == 'support.open' for a in self.store.list_audit(limit=20)))
+        self.assertEqual(self.request('/api/support', 'DELETE', None, auth)[0], 200)
+        self.assertEqual(self.request(f'/api/s/{self.a}/students', headers=auth)[0], 403)
+        # teachers cannot open support mode
+        tauth, _ = self.login('teach_a', 'TeacherPass123')
+        self.assertEqual(self.request(f'/api/support/{self.a}', 'POST', {}, tauth)[0], 403)
+
     def test_login_cookie_flags_and_logout(self):
         auth, raw_cookie = self.login('root', 'test-fixture-pass-1')
         for flag in ('HttpOnly', 'SameSite=Strict', 'Path=/'):
@@ -113,6 +134,7 @@ class HttpTest(unittest.TestCase):
 
     def test_photo_upload_and_download(self):
         auth, _ = self.login('root', 'test-fixture-pass-1')
+        self.support(auth, self.a)
         png = synthetic_avatar('upload')
         status, _, body = self.request(f'/api/s/{self.a}/students/{self.st_a}/photos', 'POST',
                                        {'data_base64': base64.b64encode(png).decode()}, auth)
@@ -159,6 +181,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.request('/api/nope', headers=auth)[0], 404)
         self.assertEqual(self.request('/api/schools', 'DELETE', None, auth)[0], 405)
         self.assertEqual(self.request('/../core.py')[0], 404)
+        self.support(auth, self.a)
         self.assertEqual(self.request(f'/api/s/{self.a}/attendance?class_id=abc', headers=auth)[0], 400)
 
     def test_login_throttle(self):

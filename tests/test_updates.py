@@ -95,7 +95,7 @@ class UpdateTests(unittest.TestCase):
         if role != 'superadmin':
             payload['school_id'] = self.sid
         user = self.store.create_user(payload)['user']
-        code = self.store.tg_staff_code(user, self.sid if role == 'superadmin' else None)
+        code = self.store.tg_staff_code(user)
         self.store.tg_redeem(code, chat, 'private')
 
     def test_only_admins_notified_once(self):
@@ -104,7 +104,7 @@ class UpdateTests(unittest.TestCase):
         self._link('teacher', 103)
         updates.check(self.store, BASE, fake(NEW))
         items = updates.notifications(self.store)
-        self.assertEqual(sorted(i[0] for i in items), [101, 102])
+        self.assertEqual(sorted(i[0] for i in items), [101])   # hosted service: clients never install updates
 
         sent = []
 
@@ -121,13 +121,16 @@ class UpdateTests(unittest.TestCase):
         bot.api = API('x')
         bot.run_notifications()
         bot.run_notifications()  # de-duplicated
-        self.assertEqual(sorted(c for c, _ in sent), [101, 102])
-        self.assertIn('Fix camera reconnect', sent[0][1])
+        notices = [(c, m) for c, m in sent if 'Fix camera reconnect' in m]   # the platform channel also gets "server up"
+        self.assertEqual([c for c, _ in notices], [101])
 
-    def test_superadmin_needs_school_for_link(self):
+    def test_superadmin_links_platform_channel(self):
         user = self.store.create_user({'username': 'root', 'role': 'superadmin'})['user']
-        with self.assertRaises(core.InputError):
-            self.store.tg_staff_code(user)
+        code = self.store.tg_staff_code(user)
+        self.assertTrue(code.startswith('a'))
+        self.assertEqual(self.store.tg_redeem(code, 900, 'private')['kind'], 'platform')
+        self.assertEqual(self.store.tg_platform_chats(), [(900, 'ru')])
+        self.assertEqual(self.store.tg_client_admin_chats(self.sid), [])   # not a client's chat
 
 
 if __name__ == '__main__':

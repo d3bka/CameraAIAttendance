@@ -72,6 +72,15 @@ PHONE_RE = re.compile(r'^\+?[0-9 ()\-]{7,20}$')
 EMAIL_RE = re.compile(r'^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,20}$')
 TG_PARENT_TTL = timedelta(days=30)
 TG_NOTIFY_WINDOW = timedelta(hours=3)
+TG_SELF_TTL = timedelta(days=30)
+TRIAL_DAYS = 14             # a new client works for free this long
+GRACE_DAYS = 5              # after the paid period: full service with a red banner, then read-only
+SUPPORT_TTL = timedelta(hours=2)
+CLIENT_KINDS = ('school', 'company')
+NOTIFY_MODES = ('all', 'late', 'off')  # parent messages: every arrival / only late+absent / none
+LIVE_TTL = timedelta(seconds=25)       # a live view lasts this long after the viewer's last keep-alive
+LIVE_FRAME_TTL = timedelta(seconds=10)
+MAX_LIVE_FRAME = 1024 * 1024
 PASSWORD_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
 
 
@@ -183,6 +192,59 @@ def require_float(value, field: str, low: float, high: float) -> float:
     return number
 
 
+def normalize_phone(value, field: str = 'Телефон') -> str:
+    """'' or '+<digits>'. Uzbek numbers may be typed without the country code (90 123 45 67)."""
+    if value in (None, ''):
+        return ''
+    if not isinstance(value, str) or not PHONE_RE.fullmatch(value.strip()):
+        raise InputError(f'{field}: номер вида +998 90 123 45 67')
+    digits = re.sub(r'\D', '', value)
+    if len(digits) == 9:
+        digits = '998' + digits
+    if not 9 <= len(digits) <= 15:
+        raise InputError(f'{field}: номер вида +998 90 123 45 67')
+    return '+' + digits
+
+
+def phone_key(value) -> str:
+    """Last 9 digits: the same person whether the number was saved with or without +998."""
+    digits = re.sub(r'\D', '', str(value or ''))
+    return digits[-9:] if len(digits) >= 9 else ''
+
+
+def subscription(school, today=None) -> dict:
+    """Billing state of a client.
+
+    trial/active  - paid period (days_left >= 0); 'expiring' when 7 days or fewer are left
+    grace         - up to GRACE_DAYS after the end: everything works, the cabinet shows a red banner
+    blocked       - later: read-only cabinet, no Telegram messages; cameras keep recording attendance
+    suspended     - switched off by the superadmin
+    unlimited     - no end date (internal / demo)"""
+    today = today or datetime.now(TZ).date()
+    paid_until = school.get('paid_until')
+    out = {'plan': school.get('plan') or 'trial', 'paid_until': paid_until, 'days_left': None, 'expiring': False,
+           'grace_until': None, 'read_only': False}
+    if school.get('suspended'):
+        state = 'suspended'
+    elif not paid_until:
+        state = 'unlimited'
+    else:
+        end = date.fromisoformat(paid_until)
+        left = (end - today).days
+        out['days_left'] = left
+        out['grace_until'] = (end + timedelta(days=GRACE_DAYS)).isoformat()
+        if left >= 0:
+            state = 'trial' if out['plan'] == 'trial' else 'active'
+            out['expiring'] = left <= 7
+        elif left >= -GRACE_DAYS:
+            state = 'grace'
+        else:
+            state = 'blocked'
+    out['state'] = state
+    out['read_only'] = state in ('blocked', 'suspended')
+    return out
+
+
 def require_hhmm(value, field: str) -> str:
     if not isinstance(value, str) or not HHMM_RE.fullmatch(value):
         raise InputError(f'{field}: формат ЧЧ:ММ')
@@ -241,6 +303,14 @@ def sniff_image(data: bytes) -> str | None:
     return None
 
 
+TG_CODES_DDL = '''CREATE TABLE IF NOT EXISTS tg_codes (
+    code_hash TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('parent','staff','group','self','platform')),
+    school_id INTEGER REFERENCES schools(id) ON DELETE CASCADE,
+    student_id INTEGER REFERENCES students(id) ON DELETE CASCADE,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    uses_left INTEGER NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL
+)'''
+
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS schools (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, city TEXT NOT NULL DEFAULT '',
@@ -255,7 +325,21 @@ CREATE TABLE IF NOT EXISTS schools (
     staff_end TEXT NOT NULL DEFAULT '17:00',
     staff_grace_min INTEGER NOT NULL DEFAULT 10,
     staff_workdays TEXT NOT NULL DEFAULT '1,2,3,4,5,6',
+    client_kind TEXT NOT NULL DEFAULT 'school',
+    plan TEXT NOT NULL DEFAULT 'trial',
+    paid_until TEXT,
+    suspended INTEGER NOT NULL DEFAULT 0,
+    contact_name TEXT NOT NULL DEFAULT '',
+    contact_phone TEXT NOT NULL DEFAULT '',
+    notify_mode TEXT NOT NULL DEFAULT 'late',
+    staff_digest INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+    amount INTEGER NOT NULL, months INTEGER NOT NULL, plan TEXT NOT NULL DEFAULT '', paid_at TEXT NOT NULL,
+    period_from TEXT NOT NULL, period_to TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -268,7 +352,8 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    csrf TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, expires_at TEXT NOT NULL
+    csrf TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+    support_school_id INTEGER, support_until TEXT
 );
 CREATE TABLE IF NOT EXISTS classes (
     id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
@@ -278,7 +363,8 @@ CREATE TABLE IF NOT EXISTS classes (
 CREATE TABLE IF NOT EXISTS students (
     id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
     class_id INTEGER NOT NULL REFERENCES classes(id), code TEXT NOT NULL,
-    full_name TEXT NOT NULL, position TEXT NOT NULL DEFAULT '', consent_at TEXT NOT NULL, created_at TEXT NOT NULL,
+    full_name TEXT NOT NULL, position TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '',
+    consent_at TEXT NOT NULL, created_at TEXT NOT NULL,
     UNIQUE (school_id, code)
 );
 CREATE TABLE IF NOT EXISTS staff_marks (
@@ -369,13 +455,7 @@ CREATE TABLE IF NOT EXISTS summaries (
     school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE, day TEXT NOT NULL,
     text TEXT NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (school_id, day)
 );
-CREATE TABLE IF NOT EXISTS tg_codes (
-    code_hash TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('parent','staff','group')),
-    school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
-    student_id INTEGER REFERENCES students(id) ON DELETE CASCADE,
-    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-    uses_left INTEGER NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL
-);
+''' + TG_CODES_DDL + ''';
 CREATE TABLE IF NOT EXISTS tg_links (
     id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, chat_type TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('parent','staff','group')),
@@ -386,6 +466,20 @@ CREATE TABLE IF NOT EXISTS tg_links (
     UNIQUE (chat_id, kind, school_id, student_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS tg_sent (key TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tg_people (
+    id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL,
+    school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+    student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+    via TEXT NOT NULL DEFAULT 'link', lang TEXT NOT NULL DEFAULT 'ru', active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL, UNIQUE (chat_id, student_id)
+);
+CREATE TABLE IF NOT EXISTS tg_platform (
+    id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL UNIQUE,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    lang TEXT NOT NULL DEFAULT 'ru', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tg_people_person ON tg_people(student_id, active);
+CREATE INDEX IF NOT EXISTS idx_payments_school ON payments(school_id, paid_at);
 CREATE INDEX IF NOT EXISTS idx_tg_links_school ON tg_links(school_id, kind, active);
 CREATE INDEX IF NOT EXISTS idx_events_school_day ON events(school_id, local_day, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_events_student_day ON events(student_id, local_day);
@@ -412,6 +506,8 @@ class Store:
         self._snap_lock = threading.Lock()
         self._snap_requests: dict = {}
         self._snapshots: dict = {}
+        self._live: dict = {}         # (sid, camera_key) -> {'until', 'size'}: someone is watching right now
+        self._live_frames: dict = {}  # (sid, camera_key) -> {'at', 'image'}: latest JPEG only, never on disk
         self.setup()
 
     def _open(self):
@@ -493,6 +589,34 @@ class Store:
                 db.execute('ALTER TABLE events ADD COLUMN second_score REAL')
             if 'liveness' not in event_cols:
                 db.execute('ALTER TABLE events ADD COLUMN liveness REAL')
+            # v3: clients & subscriptions, staff phones, employee/superadmin Telegram, support sessions
+            if 'paid_until' not in school_cols:
+                for col, ddl in (('client_kind', "TEXT NOT NULL DEFAULT 'school'"), ('plan', "TEXT NOT NULL DEFAULT 'trial'"),
+                                 ('paid_until', 'TEXT'), ('suspended', 'INTEGER NOT NULL DEFAULT 0'),
+                                 ('contact_name', "TEXT NOT NULL DEFAULT ''"), ('contact_phone', "TEXT NOT NULL DEFAULT ''"),
+                                 ('notify_mode', "TEXT NOT NULL DEFAULT 'late'"), ('staff_digest', 'INTEGER NOT NULL DEFAULT 1')):
+                    db.execute(f'ALTER TABLE schools ADD COLUMN {col} {ddl}')
+                # clients that existed before billing get a trial period instead of being blocked on upgrade
+                db.execute('UPDATE schools SET paid_until=? WHERE paid_until IS NULL',
+                           ((datetime.now(TZ).date() + timedelta(days=TRIAL_DAYS)).isoformat(),))
+            if 'phone' not in {r['name'] for r in db.execute('PRAGMA table_info(students)')}:
+                db.execute("ALTER TABLE students ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+            if 'support_school_id' not in {r['name'] for r in db.execute('PRAGMA table_info(sessions)')}:
+                db.execute('ALTER TABLE sessions ADD COLUMN support_school_id INTEGER')
+                db.execute('ALTER TABLE sessions ADD COLUMN support_until TEXT')
+            tg_codes_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tg_codes'").fetchone()[0]
+            if "'platform'" not in tg_codes_sql:  # widen the kind CHECK and allow codes without a school
+                db.execute('ALTER TABLE tg_codes RENAME TO tg_codes_v2')
+                db.execute(TG_CODES_DDL)
+                db.execute('INSERT INTO tg_codes(code_hash,kind,school_id,student_id,user_id,uses_left,created_at,expires_at) '
+                           'SELECT code_hash,kind,school_id,student_id,user_id,uses_left,created_at,expires_at FROM tg_codes_v2')
+                db.execute('DROP TABLE tg_codes_v2')
+            # superadmins used to subscribe to one school's alerts: move them to the platform channel (no client data)
+            for r in db.execute("SELECT l.chat_id, l.user_id, l.lang FROM tg_links l JOIN users u ON u.id=l.user_id "
+                                "WHERE l.kind='staff' AND l.active=1 AND u.role='superadmin'").fetchall():
+                db.execute('INSERT OR IGNORE INTO tg_platform(chat_id,user_id,lang,created_at) VALUES(?,?,?,?)',
+                           (r['chat_id'], r['user_id'], r['lang'], iso(now_utc())))
+            db.execute("UPDATE tg_links SET active=0 WHERE kind='staff' AND user_id IN (SELECT id FROM users WHERE role='superadmin')")
 
     # ------------------------------------------------------------------ audit
     def _audit(self, db, actor, school_id, action, detail=''):
@@ -565,8 +689,9 @@ class Store:
         with self.connect() as db:
             try:
                 cur = db.execute('INSERT INTO schools(name,city,late_grace_min,auto_absent,auto_learn,face_auto_threshold,'
-                                 'face_review_threshold,created_at) VALUES(?,?,?,?,?,?,?,?)',
-                                 (name, city, grace, auto_absent, auto_learn, auto, review, iso(now_utc())))
+                                 'face_review_threshold,paid_until,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                                 (name, city, grace, auto_absent, auto_learn, auto, review,
+                                  (datetime.now(TZ).date() + timedelta(days=TRIAL_DAYS)).isoformat(), iso(now_utc())))
             except sqlite3.IntegrityError:
                 raise InputError('Школа с таким названием уже существует') from None
             sid = cur.lastrowid
@@ -588,6 +713,15 @@ class Store:
                 if payload['ai_summaries'] not in (True, False, 0, 1):
                     raise InputError('ai_summaries: true или false')
                 db.execute('UPDATE schools SET ai_summaries=? WHERE id=?', (int(payload['ai_summaries']), sid))
+            # notification policy is the client's own choice; plan/paid_until/suspension are NOT editable here (superadmin only)
+            if 'notify_mode' in payload:
+                if payload['notify_mode'] not in NOTIFY_MODES:
+                    raise InputError('notify_mode: all, late или off')
+                db.execute('UPDATE schools SET notify_mode=? WHERE id=?', (payload['notify_mode'], sid))
+            if 'staff_digest' in payload:
+                if payload['staff_digest'] not in (True, False, 0, 1):
+                    raise InputError('staff_digest: true или false')
+                db.execute('UPDATE schools SET staff_digest=? WHERE id=?', (int(payload['staff_digest']), sid))
             if any(k in payload for k in ('staff_start', 'staff_end', 'staff_grace_min', 'staff_workdays')):
                 start = require_hhmm(payload.get('staff_start', current['staff_start']), 'Начало рабочего дня')
                 end = require_hhmm(payload.get('staff_end', current['staff_end']), 'Конец рабочего дня')
@@ -792,7 +926,8 @@ class Store:
             return None
         with self.connect() as db:
             row = db.execute('''SELECT u.id,u.username,u.full_name,u.role,u.school_id,u.active,s.csrf,s.expires_at,
-                                sc.name AS school_name
+                                s.support_school_id,s.support_until,
+                                sc.name AS school_name,sc.client_kind,sc.plan,sc.paid_until,sc.suspended
                                 FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN schools sc ON sc.id=u.school_id
                                 WHERE s.token_hash=?''', (sha256_hex(token),)).fetchone()
             if row is None:
@@ -800,7 +935,23 @@ class Store:
             if from_iso(row['expires_at']) <= now_utc() or not row['active']:
                 db.execute('DELETE FROM sessions WHERE token_hash=?', (sha256_hex(token),))
                 return None
-            return dict(row)
+            user = dict(row)
+            if user['support_until'] and from_iso(user['support_until']) <= now_utc():
+                user['support_school_id'] = user['support_until'] = None
+            return user
+
+    def set_support(self, token, sid, actor):
+        """Superadmin support mode: this session may open one client's cabinet for SUPPORT_TTL (audited)."""
+        with self.connect() as db:
+            if sid is None:
+                db.execute('UPDATE sessions SET support_school_id=NULL, support_until=NULL WHERE token_hash=?', (sha256_hex(token),))
+                return {'support': None}
+            school = self._school(db, sid)
+            until = now_utc() + SUPPORT_TTL
+            db.execute('UPDATE sessions SET support_school_id=?, support_until=? WHERE token_hash=?',
+                       (sid, iso(until), sha256_hex(token)))
+            self._audit(db, actor, sid, 'support.open', f"кабинет открыт службой поддержки до {until.astimezone(TZ):%H:%M}")
+        return {'support': {'school_id': sid, 'school_name': school['name'], 'until': iso(until)}}
 
     def delete_session(self, token):
         if token:
@@ -1193,7 +1344,9 @@ class Store:
         with self.connect() as db:
             for r in db.execute('SELECT c.camera_key,c.source_type,c.rtsp_url,c.nvr_channel,c.stream,n.host,n.rtsp_port,n.username,'
                                 'n.password,n.http_port,n.sdk_port,n.decoder FROM cameras c LEFT JOIN nvrs n ON n.id=c.nvr_id '
-                                "WHERE c.school_id=? AND c.enabled=1 AND c.kind<>'observe'", (sid,)):
+                                # 'observe' cameras are included for the live view only: they have no schedule window,
+                                # so the worker never runs recognition on them
+                                'WHERE c.school_id=? AND c.enabled=1', (sid,)):
                 if r['source_type'] == 'rtsp' and r['rtsp_url']:
                     out[r['camera_key']] = r['rtsp_url']
                 elif r['source_type'] == 'nvr' and r['host'] and r['nvr_channel'] and r['decoder'] == 'sdk':
@@ -1248,6 +1401,59 @@ class Store:
                 self._snapshots.pop((sid, row['camera_key']), None)
                 snap = None
         return snap, waiting
+
+    # ------------------------------------------------------------------ live view (1-2 fps through the school's AI worker), memory only
+    def live_request(self, sid, cam_ids, size='small'):
+        """A viewer keeps cameras live by calling this every ~10 s; the worker streams only while it is called."""
+        if not isinstance(cam_ids, list) or not 1 <= len(cam_ids) <= 16:
+            raise InputError('Выберите от 1 до 16 камер')
+        size = 'large' if size == 'large' else 'small'
+        ids = [require_int(c, 'Камера', 1, 2**31) for c in cam_ids]
+        with self.connect() as db:
+            rows = db.execute(f"SELECT id, camera_key FROM cameras WHERE school_id=? AND enabled=1 AND id IN ({','.join('?' * len(ids))})",
+                              (sid, *ids)).fetchall()
+        now = now_utc()
+        out = []
+        with self._snap_lock:
+            for k in [k for k, v in self._live.items() if v['until'] < now]:
+                del self._live[k]
+            for r in rows:
+                key = (sid, r['camera_key'])
+                self._live[key] = {'until': now + LIVE_TTL, 'size': size}  # the latest viewer request decides the size
+                frame = self._live_frames.get(key)
+                out.append({'id': r['id'], 'has_frame': bool(frame and now - frame['at'] <= LIVE_FRAME_TTL)})
+        return {'cameras': out}
+
+    def live_requests(self, sid):
+        """{camera_key: 'small'|'large'} the worker must stream now."""
+        now = now_utc()
+        with self._snap_lock:
+            return {key: v['size'] for (s, key), v in self._live.items() if s == sid and v['until'] >= now}
+
+    def store_live_frame(self, sid, camera_key, image):
+        key = require_code(camera_key, 'camera_key')
+        if not image or len(image) > MAX_LIVE_FRAME or sniff_image(image) != 'image/jpeg':
+            raise InputError('Ожидается JPEG до 1 МБ')
+        now = now_utc()
+        with self._snap_lock:
+            watching = (sid, key) in self._live and self._live[(sid, key)]['until'] >= now
+            if watching:
+                self._live_frames[(sid, key)] = {'at': now, 'image': image}
+            else:
+                self._live_frames.pop((sid, key), None)
+        return {'continue': watching}
+
+    def live_frame(self, sid, cam_id):
+        with self.connect() as db:
+            row = db.execute('SELECT camera_key FROM cameras WHERE id=? AND school_id=?', (cam_id, sid)).fetchone()
+        if row is None:
+            raise NotFound('Камера не найдена')
+        with self._snap_lock:
+            frame = self._live_frames.get((sid, row['camera_key']))
+            if frame and now_utc() - frame['at'] > LIVE_FRAME_TTL:
+                self._live_frames.pop((sid, row['camera_key']), None)
+                frame = None
+        return frame
 
     def delete_camera(self, sid, cam_id, actor=None):
         with self.connect() as db:
@@ -1683,7 +1889,9 @@ class Store:
 
     def _staff_rows(self, db, sid):
         return [dict(r) for r in db.execute(
-            "SELECT s.id,s.code,s.full_name,s.position,s.consent_at FROM students s JOIN classes c ON c.id=s.class_id "
+            "SELECT s.id,s.code,s.full_name,s.position,s.phone,s.consent_at,"
+            "(SELECT COUNT(*) FROM tg_people t WHERE t.student_id=s.id AND t.active=1) AS telegram "
+            "FROM students s JOIN classes c ON c.id=s.class_id "
             "WHERE s.school_id=? AND c.kind='staff' ORDER BY s.full_name", (sid,))]
 
     def list_staff(self, sid):
@@ -1702,6 +1910,7 @@ class Store:
     def create_staff(self, sid, payload, actor=None):
         full_name = require_text(payload.get('full_name'), 'ФИО', 120)
         position = require_text(payload.get('position', ''), 'Должность', 80, allow_empty=True)
+        phone = normalize_phone(payload.get('phone', ''))
         if payload.get('consent_confirmed') is not True:
             raise InputError('Требуется письменное согласие сотрудника на обработку фото')
         code = payload.get('code')
@@ -1717,12 +1926,12 @@ class Store:
             code = require_code(code, 'Код сотрудника')
             group = self._staff_group(db, sid, create=True)
             try:
-                cur = db.execute('INSERT INTO students(school_id,class_id,code,full_name,position,consent_at,created_at) '
-                                 'VALUES(?,?,?,?,?,?,?)', (sid, group, code, full_name, position, iso(now_utc()), iso(now_utc())))
+                cur = db.execute('INSERT INTO students(school_id,class_id,code,full_name,position,phone,consent_at,created_at) '
+                                 'VALUES(?,?,?,?,?,?,?,?)', (sid, group, code, full_name, position, phone, iso(now_utc()), iso(now_utc())))
             except sqlite3.IntegrityError:
                 raise InputError('Этот код уже занят (ученик или сотрудник)') from None
             self._audit(db, actor, sid, 'staff.create', code)
-            return {'id': cur.lastrowid, 'code': code, 'full_name': full_name, 'position': position}
+            return {'id': cur.lastrowid, 'code': code, 'full_name': full_name, 'position': position, 'phone': phone}
 
     def update_staff(self, sid, pid, payload, actor=None):
         with self.connect() as db:
@@ -1732,6 +1941,11 @@ class Store:
             if 'position' in payload:
                 db.execute('UPDATE students SET position=? WHERE id=?',
                            (require_text(payload['position'], 'Должность', 80, allow_empty=True), pid))
+            if 'phone' in payload:
+                phone = normalize_phone(payload['phone'])
+                if phone_key(phone) != phone_key(member['phone']):  # a new number: links made via the old one end
+                    db.execute("UPDATE tg_people SET active=0 WHERE student_id=? AND via='phone'", (pid,))
+                db.execute('UPDATE students SET phone=? WHERE id=?', (phone, pid))
             self._audit(db, actor, sid, 'staff.update', member['code'])
         return {'updated': True}
 
@@ -1989,6 +2203,8 @@ class Store:
         school = self.create_school({'name': name, 'city': app['city']}, actor)
         invite = self.create_invite({'role': 'school_admin', 'school_id': school['id'], 'full_name': app['contact_name']}, actor)
         with self.connect() as db:
+            db.execute('UPDATE schools SET contact_name=?, contact_phone=? WHERE id=?',
+                       (app['contact_name'][:120], (app['phone'] or '')[:20], school['id']))
             db.execute("UPDATE applications SET status='approved', decided_at=?, school_id=? WHERE id=?",
                        (iso(now_utc()), school['id'], aid))
             self._audit(db, actor, school['id'], 'application.approve', name)
@@ -2185,7 +2401,7 @@ class Store:
 
     # ------------------------------------------------------------------ telegram: link codes
     def _tg_code(self, db, kind, sid, student_id=None, user_id=None, uses=1, ttl=INVITE_TTL):
-        code = {'parent': 'p', 'staff': 's', 'group': 'g'}[kind] + secrets.token_urlsafe(18)
+        code = {'parent': 'p', 'staff': 's', 'group': 'g', 'self': 'e', 'platform': 'a'}[kind] + secrets.token_urlsafe(18)
         now = now_utc()
         db.execute('INSERT INTO tg_codes(code_hash,kind,school_id,student_id,user_id,uses_left,created_at,expires_at) '
                    'VALUES(?,?,?,?,?,?,?,?)', (sha256_hex(code), kind, sid, student_id, user_id, uses, iso(now), iso(now + ttl)))
@@ -2205,23 +2421,91 @@ class Store:
         return out
 
     def tg_staff_code(self, user, school_id=None):
-        """Staff are bound to their school; a superadmin picks a school (its alerts + platform update notices)."""
-        sid = user.get('school_id')
-        if user.get('role') == 'superadmin' and school_id is not None:
-            sid = require_int(school_id, 'Школа', 1, 2**31)
-        if not sid:
-            raise InputError('Выберите школу, уведомления которой нужно получать')
+        """Staff are bound to their school. A superadmin gets the platform channel instead: server health,
+        subscriptions, new applications, updates — never a client's attendance data."""
         with self.connect() as db:
+            if user.get('role') == 'superadmin':
+                return self._tg_code(db, 'platform', None, user_id=user['id'])
+            sid = user.get('school_id')
+            if not sid:
+                raise InputError('Пользователь не привязан к школе')
             self._school(db, sid)
             return self._tg_code(db, 'staff', sid, user_id=user['id'])
 
+    def tg_self_code(self, sid, pid, actor=None):
+        """Personal one-time link of an employee (when Telegram's phone differs from the one in the staff list)."""
+        with self.connect() as db:
+            member = self._staff_member(db, sid, pid)
+            code = self._tg_code(db, 'self', sid, student_id=pid, uses=1, ttl=TG_SELF_TTL)
+            self._audit(db, actor, sid, 'telegram.self_link', member['code'])
+        return code
+
+    def tg_platform_chats(self):
+        """[(chat_id, lang)] of the superadmins' platform channel."""
+        with self.connect() as db:
+            rows = db.execute('SELECT p.chat_id, p.lang FROM tg_platform p LEFT JOIN users u ON u.id=p.user_id '
+                              "WHERE p.active=1 AND (u.id IS NULL OR (u.active=1 AND u.role='superadmin'))").fetchall()
+        return [(r['chat_id'], r['lang']) for r in rows]
+
     def tg_admin_chats(self):
-        """[(chat_id, lang)] of active private subscriptions of superadmins and school admins (one per chat)."""
+        """Platform update notices: superadmins only (clients of the hosted service never install updates)."""
+        return self.tg_platform_chats()
+
+    def tg_client_admin_chats(self, sid):
+        """[(chat_id, lang)] of a client's school admins (subscription reminders go to them, not to teachers)."""
         with self.connect() as db:
             rows = db.execute("SELECT l.chat_id, MAX(l.lang) AS lang FROM tg_links l JOIN users u ON u.id=l.user_id "
-                              "WHERE l.active=1 AND l.kind='staff' AND u.active=1 AND u.role IN ('superadmin','school_admin') "
-                              "GROUP BY l.chat_id").fetchall()
+                              "WHERE l.active=1 AND l.kind='staff' AND l.school_id=? AND u.active=1 AND u.role='school_admin' "
+                              "GROUP BY l.chat_id", (sid,)).fetchall()
         return [(r['chat_id'], r['lang']) for r in rows]
+
+    def tg_person_chats(self, sid, person_ids):
+        """{person_id: [(chat_id, lang)]}: an employee's own chats, a pupil's parents' chats."""
+        ids = [int(i) for i in person_ids]
+        out = {i: [] for i in ids}
+        if not ids:
+            return out
+        q = ','.join('?' * len(ids))
+        with self.connect() as db:
+            for r in db.execute(f'SELECT student_id, chat_id, lang FROM tg_people WHERE school_id=? AND active=1 AND student_id IN ({q})',
+                                (sid, *ids)):
+                out[r['student_id']].append((r['chat_id'], r['lang']))
+            for r in db.execute(f"SELECT student_id, chat_id, lang FROM tg_links WHERE school_id=? AND kind='parent' AND active=1 "
+                                f'AND student_id IN ({q})', (sid, *ids)):
+                out[r['student_id']].append((r['chat_id'], r['lang']))
+        return out
+
+    def people_by_ids(self, sid, person_ids):
+        """[{id, full_name, is_staff}] of this school's people (unknown or foreign ids are dropped)."""
+        ids = sorted({require_int(i, 'Получатель', 1, 2**31) for i in person_ids})
+        if not ids:
+            return []
+        with self.connect() as db:
+            self._school(db, sid)
+            rows = db.execute(f"SELECT s.id, s.full_name, c.kind='staff' AS is_staff FROM students s JOIN classes c ON c.id=s.class_id "
+                              f"WHERE s.school_id=? AND s.id IN ({','.join('?' * len(ids))})", (sid, *ids)).fetchall()
+        return [{'id': r['id'], 'full_name': r['full_name'], 'is_staff': bool(r['is_staff'])} for r in rows]
+
+    def tg_link_phone(self, chat_id, phone, lang='ru'):
+        """The bot received the user's OWN contact (Telegram-verified number): link every employee record with it."""
+        key = phone_key(phone)
+        if not key:
+            return []
+        lang = lang if lang in ('ru', 'uz') else 'ru'
+        found = []
+        with self.connect() as db:
+            rows = db.execute("SELECT s.id, s.school_id, s.full_name, s.phone, sc.name AS school_name FROM students s "
+                              "JOIN classes c ON c.id=s.class_id JOIN schools sc ON sc.id=s.school_id "
+                              "WHERE c.kind='staff' AND s.phone<>''").fetchall()
+            for r in rows:
+                if phone_key(r['phone']) != key:
+                    continue
+                db.execute("INSERT INTO tg_people(chat_id,school_id,student_id,via,lang,created_at) VALUES(?,?,?,'phone',?,?) "
+                           "ON CONFLICT(chat_id,student_id) DO UPDATE SET active=1, via='phone', lang=excluded.lang",
+                           (chat_id, r['school_id'], r['id'], lang, iso(now_utc())))
+                self._audit(db, {'username': f'telegram:{chat_id}'}, r['school_id'], 'telegram.link_self', r['full_name'])
+                found.append({'name': r['full_name'], 'school': r['school_name']})
+        return found
 
     def tg_group_code(self, sid, actor=None):
         with self.connect() as db:
@@ -2231,11 +2515,11 @@ class Store:
             return code
 
     def tg_redeem(self, code, chat_id, chat_type, lang='ru'):
-        if not isinstance(code, str) or not re.fullmatch(r'[psg][A-Za-z0-9_-]{20,40}', code):
+        if not isinstance(code, str) or not re.fullmatch(r'[psgea][A-Za-z0-9_-]{20,40}', code):
             raise NotFound('bad code')
         lang = lang if lang in ('ru', 'uz') else 'ru'
         with self.connect() as db:
-            row = db.execute('SELECT c.*, s.name AS school_name FROM tg_codes c JOIN schools s ON s.id=c.school_id '
+            row = db.execute('SELECT c.*, s.name AS school_name FROM tg_codes c LEFT JOIN schools s ON s.id=c.school_id '
                              'WHERE c.code_hash=?', (sha256_hex(code),)).fetchone()
             if row is None or row['uses_left'] < 1 or from_iso(row['expires_at']) <= now_utc():
                 raise NotFound('expired')
@@ -2243,9 +2527,25 @@ class Store:
             if (row['kind'] == 'group') != is_group:
                 raise InputError('wrong chat type')  # parent/staff links only in private chats (child data stays private)
             db.execute('UPDATE tg_codes SET uses_left=uses_left-1 WHERE code_hash=?', (sha256_hex(code),))
+            now = iso(now_utc())
+            if row['kind'] == 'platform':
+                user = db.execute("SELECT full_name FROM users WHERE id=? AND role='superadmin' AND active=1", (row['user_id'],)).fetchone()
+                if user is None:
+                    raise NotFound('expired')
+                db.execute('INSERT INTO tg_platform(chat_id,user_id,lang,created_at) VALUES(?,?,?,?) '
+                           'ON CONFLICT(chat_id) DO UPDATE SET active=1, user_id=excluded.user_id', (chat_id, row['user_id'], lang, now))
+                self._audit(db, {'username': f'telegram:{chat_id}'}, None, 'telegram.link_platform', user['full_name'])
+                return {'kind': 'platform', 'school': '', 'name': user['full_name'], 'cls': ''}
+            if row['kind'] == 'self':
+                st = db.execute('SELECT full_name FROM students WHERE id=?', (row['student_id'],)).fetchone()
+                db.execute("INSERT INTO tg_people(chat_id,school_id,student_id,via,lang,created_at) VALUES(?,?,?,'link',?,?) "
+                           "ON CONFLICT(chat_id,student_id) DO UPDATE SET active=1, lang=excluded.lang",
+                           (chat_id, row['school_id'], row['student_id'], lang, now))
+                self._audit(db, {'username': f'telegram:{chat_id}'}, row['school_id'], 'telegram.link_self', st['full_name'])
+                return {'kind': 'self', 'school': row['school_name'], 'name': st['full_name'], 'cls': ''}
             db.execute('INSERT INTO tg_links(chat_id,chat_type,kind,school_id,student_id,user_id,lang,created_at) VALUES(?,?,?,?,?,?,?,?) '
                        'ON CONFLICT(chat_id,kind,school_id,student_id,user_id) DO UPDATE SET active=1, lang=excluded.lang',
-                       (chat_id, chat_type, row['kind'], row['school_id'], row['student_id'], row['user_id'], lang, iso(now_utc())))
+                       (chat_id, chat_type, row['kind'], row['school_id'], row['student_id'], row['user_id'], lang, now))
             info = {'kind': row['kind'], 'school': row['school_name'], 'name': '', 'cls': ''}
             if row['student_id']:
                 st = db.execute('SELECT s.full_name, c.name FROM students s JOIN classes c ON c.id=s.class_id WHERE s.id=?',
@@ -2258,18 +2558,23 @@ class Store:
 
     def tg_unlink_chat(self, chat_id):
         with self.connect() as db:
-            return db.execute('UPDATE tg_links SET active=0 WHERE chat_id=? AND active=1', (chat_id,)).rowcount
+            return sum(db.execute(f'UPDATE {table} SET active=0 WHERE chat_id=? AND active=1', (chat_id,)).rowcount
+                       for table in ('tg_links', 'tg_people', 'tg_platform'))
 
     tg_deactivate_chat = tg_unlink_chat
 
     def tg_chat_lang(self, chat_id):
         with self.connect() as db:
-            row = db.execute('SELECT lang FROM tg_links WHERE chat_id=? ORDER BY active DESC, id DESC LIMIT 1', (chat_id,)).fetchone()
-        return row['lang'] if row else None
+            for table in ('tg_links', 'tg_people', 'tg_platform'):
+                row = db.execute(f'SELECT lang FROM {table} WHERE chat_id=? ORDER BY active DESC, id DESC LIMIT 1', (chat_id,)).fetchone()
+                if row:
+                    return row['lang']
+        return None
 
     def tg_set_lang(self, chat_id, lang):
         with self.connect() as db:
-            db.execute('UPDATE tg_links SET lang=? WHERE chat_id=?', ('uz' if lang == 'uz' else 'ru', chat_id))
+            for table in ('tg_links', 'tg_people', 'tg_platform'):
+                db.execute(f'UPDATE {table} SET lang=? WHERE chat_id=?', ('uz' if lang == 'uz' else 'ru', chat_id))
 
     def tg_subscribers(self, sid):
         with self.connect() as db:
@@ -2308,6 +2613,16 @@ class Store:
             else:
                 o = self.overview(link['school_id'], today)
                 lines.append((o['school']['name'], f"{o['stats']['seen_today']}/{o['stats']['students']}"))
+        with self.connect() as db:
+            people = [dict(r) for r in db.execute('SELECT school_id, student_id FROM tg_people WHERE chat_id=? AND active=1', (chat_id,))]
+        for p in people:  # an employee asks about themselves
+            sheet = self.staff_attendance(p['school_id'], today)
+            row = next((r for r in sheet['rows'] if r['person']['id'] == p['student_id']), None)
+            if row:
+                name = row['person']['full_name']
+                if row['first_seen']:
+                    name += ' · ' + from_iso(row['first_seen']).astimezone(TZ).strftime('%H:%M')
+                lines.append((name, row['status']))
         return lines
 
     # ------------------------------------------------------------------ telegram: what to send
@@ -2318,16 +2633,21 @@ class Store:
         horizon = now - TG_NOTIFY_WINDOW
         out = []
         with self.connect() as db:
+            schools = {r['id']: dict(r) for r in db.execute('SELECT * FROM schools')}
             links = [dict(r) for r in db.execute('SELECT l.*, s.class_id, s.full_name FROM tg_links l LEFT JOIN students s ON s.id=l.student_id '
                                                  'WHERE l.active=1')]
             sent = {r['key'] for r in db.execute('SELECT key FROM tg_sent WHERE key LIKE ?', (f'%{day}%',))}
+        today = now.astimezone(TZ).date()
+        silent = {sid for sid, s in schools.items() if subscription(s, today)['read_only']}  # blocked/suspended clients
+        links = [l for l in links if l['school_id'] not in silent]
         by_class = {}
         for link in links:
-            if link['kind'] == 'parent':
+            if link['kind'] == 'parent' and schools[link['school_id']]['notify_mode'] != 'off':
                 by_class.setdefault((link['school_id'], link['class_id']), []).append(link)
         for (sid, cid), plinks in by_class.items():
             grid = self.attendance(sid, cid, day, now=now)
             lessons = grid['lessons']
+            only_late = schools[sid]['notify_mode'] == 'late'  # no "arrived on time" messages: parents hear only about problems
             for link in plinks:
                 row = next((r for r in grid['rows'] if r['student']['id'] == link['student_id']), None)
                 if row is None:
@@ -2340,6 +2660,9 @@ class Store:
                     slot = f"{lesson['start_time']}–{lesson['end_time']}"
                     end = datetime.combine(datetime.fromisoformat(day).date(), datetime.strptime(lesson['end_time'], '%H:%M').time(), TZ)
                     if c['status'] in ('present', 'late'):
+                        if only_late and c['status'] == 'present' and not present_before:
+                            present_before = True
+                            continue
                         if not present_before and c.get('first_seen') and from_iso(c['first_seen']) >= horizon:
                             key = f"arr:{link['student_id']}:{day}"
                             fields = {'name': name, 'lesson': title, 'time': from_iso(c['first_seen']).astimezone(TZ).strftime('%H:%M')}
@@ -2374,6 +2697,59 @@ class Store:
                                                                                'lesson': l['subject'], 'slot': f"{l['start_time']}–{l['end_time']}",
                                                                                '_dedupe': key}))
         return [item for item in out if f"{item[3]['_dedupe']}:{item[0]}" not in sent]
+
+    STAFF_DIGEST_DELAY = timedelta(minutes=20)  # after "start + grace": late people have had time to show up on camera
+
+    def tg_staff_digests(self, now=None):
+        """One message per client and workday for its admins and group: who of the staff is late / not here yet."""
+        now = now or now_utc()
+        local = now.astimezone(TZ)
+        day = local.date().isoformat()
+        out = []
+        with self.connect() as db:
+            schools = [dict(r) for r in db.execute('SELECT * FROM schools WHERE staff_digest=1')]
+            groups = {}
+            for r in db.execute("SELECT school_id, chat_id, lang FROM tg_links WHERE active=1 AND kind='group'"):
+                groups.setdefault(r['school_id'], []).append((r['chat_id'], r['lang']))
+        for school in schools:
+            sid = school['id']
+            if subscription(school, local.date())['read_only'] or str(local.isoweekday()) not in school['staff_workdays'].split(','):
+                continue
+            start = datetime.combine(local.date(), dtime.fromisoformat(school['staff_start']), TZ)
+            if now < start + timedelta(minutes=school['staff_grace_min']) + self.STAFF_DIGEST_DELAY:
+                continue
+            if now >= datetime.combine(local.date(), dtime.fromisoformat(school['staff_end']), TZ):
+                continue  # too late to be useful (e.g. the server was down in the morning)
+            chats = list(dict.fromkeys(self.tg_client_admin_chats(sid) + groups.get(sid, [])))
+            with self.connect() as db:
+                has_people = db.execute('SELECT 1 FROM tg_people WHERE school_id=? AND active=1 LIMIT 1', (sid,)).fetchone()
+            if not chats and not has_people:
+                continue
+            sheet = self.staff_attendance(sid, day, now=now)
+            if not sheet['rows'] or not sheet['gate_worked']:
+                continue  # never report people as missing when the gate cameras did not work
+            late = [r for r in sheet['rows'] if r['status'] == 'late']
+            hhmm = lambda v: from_iso(v).astimezone(TZ).strftime('%H:%M') if v else '—'  # noqa: E731
+            # the late employee hears it personally (once a day); nobody is messaged for being on time
+            own = self.tg_person_chats(sid, [r['person']['id'] for r in late]) if late and has_people else {}
+            for r in late:
+                for chat, lang in own.get(r['person']['id'], []):
+                    out.append((chat, lang, 'staff_late_self', {
+                        'name': r['person']['full_name'], 'time': hhmm(r['first_seen']),
+                        'start': school['staff_start'], '_dedupe': f"slate:{r['person']['id']}:{day}"}))
+            missing = [r for r in sheet['rows'] if r['status'] in ('not_seen', 'absent')]
+            lines = []
+            if late:
+                lines.append(f'Опоздали ({len(late)}):')
+                lines += [f"• {r['person']['full_name']} — {hhmm(r['first_seen'])}" for r in late[:40]]
+            if missing:
+                lines.append(f'Ещё не пришли ({len(missing)}):')
+                lines += [f"• {r['person']['full_name']}" for r in missing[:40]]
+            text = '\n'.join(lines) if lines else f"Все сотрудники на месте вовремя ✅ ({len(sheet['rows'])})"
+            for chat, lang in chats:
+                out.append((chat, lang, 'staff_digest', {'school': school['name'], 'start': school['staff_start'], 'text': text,
+                                                         '_dedupe': f'sdig:{sid}:{day}'}))
+        return out
 
     def tg_mark_sent(self, key):
         with self.connect() as db:

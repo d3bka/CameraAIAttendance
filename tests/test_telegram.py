@@ -45,6 +45,7 @@ class TelegramTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         s = self.store = Store(Path(self.tmp.name) / 'db.sqlite3')
         self.sid = s.create_school({'name': 'Школа 1'})['id']
+        s.update_school(self.sid, {'notify_mode': 'all'})   # these tests cover every parent message; 'late' is tested apart
         self.admin = s.create_user({'username': 'adm', 'role': 'school_admin', 'school_id': self.sid})['user']
         s.create_camera(self.sid, {'camera_key': 'room', 'name': 'Каб. 101', 'room': '101', 'kind': 'classroom'})
         self.cam = s.list_cameras(self.sid)[0]['id']
