@@ -1,4 +1,5 @@
 import base64
+import gzip
 import http.client
 import json
 import sys
@@ -8,6 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import app  # noqa: E402
 import core  # noqa: E402
 from app import ApiServer  # noqa: E402
 from core import Store  # noqa: E402
@@ -189,6 +191,45 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.request('/img/shot-staff.webp')[1]['content-type'], 'image/webp')
         for bad in ('/img/missing.jpg', '/img/../core.py', '/img/x.py', '/img/../../data/x.jpg'):
             self.assertEqual(self.request(bad)[0], 404, bad)
+
+    def test_error_before_body_is_read_still_reaches_the_browser(self):
+        # A 404/401 answered without reading a big body used to reset the connection ("Failed to fetch").
+        big = b'{"photo_base64":"' + b'A' * 3_000_000 + b'"}'
+        for route in ('/api/no-such-route', '/api/telegram/setup'):  # unknown route; known route without login
+            c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+            c.request('POST', route, big, {'Content-Type': 'application/json'})
+            r = c.getresponse()
+            self.assertIn(r.status, (401, 404), route)
+            self.assertIn('error', json.loads(r.read()))
+            c.close()
+
+    def test_static_from_memory_with_gzip_and_etag(self):
+        status, headers, body = self.request('/app.js', headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual((status, headers.get('content-encoding')), (200, 'gzip'))
+        self.assertIn(b'async function api', gzip.decompress(body))
+        self.assertEqual(headers['cache-control'], 'no-cache')
+        status, headers2, body = self.request('/app.js', headers={'If-None-Match': headers['etag']})
+        self.assertEqual((status, body), (304, b''))
+        self.assertNotIn('content-encoding', self.request('/app.js')[1])  # plain for clients without gzip
+        auth, _ = self.login('root', 'test-fixture-pass-1')
+        self.support(auth, self.a)
+        status, headers, body = self.request(f'/api/s/{self.a}/students', headers={**auth, 'Accept-Encoding': 'gzip'})
+        data = json.loads(gzip.decompress(body)) if headers.get('content-encoding') == 'gzip' else json.loads(body)
+        self.assertEqual(data['students'][0]['code'], 'A1')
+        _, headers, _ = self.request('/api/me', headers={**auth, 'Accept-Encoding': 'gzip'})
+        self.assertNotIn('content-encoding', headers)  # carries the CSRF token: never compressed
+
+    def test_restart_needed_after_pull_without_restart(self):
+        auth, _ = self.login('root', 'test-fixture-pass-1')
+        self.assertFalse(json.loads(self.request('/api/me', headers=auth)[2])['restart_needed'])
+        started = self.server.started_code
+        self.server.started_code = 'a' * 40  # the code on disk is no longer what was started
+        try:
+            self.assertTrue(json.loads(self.request('/api/me', headers=auth)[2])['restart_needed'])
+            if app.updates.installed():
+                self.assertTrue(json.loads(self.request('/api/updates', headers=auth)[2])['installed']['restart_needed'])
+        finally:
+            self.server.started_code = started
 
     def test_bad_requests(self):
         auth, _ = self.login('root', 'test-fixture-pass-1')

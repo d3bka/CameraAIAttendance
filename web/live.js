@@ -16,8 +16,10 @@ function liveImage(cam, img, status, everyMs) {
   /* swap the picture only after the next frame has loaded: no flicker, the last frame stays on a hiccup */
   let busy = false;
   let misses = 0;
+  let tick = 0;
   return setInterval(() => {
     if (busy || document.hidden) return;
+    if (misses > 3 && ++tick % 5) return;  // no frames (worker off): ask 5x less often instead of every tick
     busy = true;
     const next = new Image();
     next.onload = () => { img.src = next.src; img.hidden = false; misses = 0; status.textContent = ''; busy = false; };

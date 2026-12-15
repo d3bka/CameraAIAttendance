@@ -77,8 +77,7 @@ loadSchools = async function () {
 
 const _bootBase = boot;
 boot = async function () {
-  try { const me = await api('/api/me'); state.bot = me.bot || null; } catch { /* boot shows the login */ }
-  await _bootBase();
+  await _bootBase();  // the one /api/me call there also fills state.bot and state.restartNeeded
   if (state.me) renderBanner();
 };
 
@@ -86,6 +85,11 @@ function renderBanner() {
   let bar = $('platform-banner');
   if (!bar) { bar = h('div', { id: 'platform-banner' }); $('content').before(bar); }
   bar.replaceChildren();
+  if (isSuper() && state.restartNeeded) {
+    bar.append(h('div', { class: 'banner bad' },
+      'Код на сервере обновлён (git pull), но сервер не перезапущен — работает старая версия, новые кнопки могут не работать. ' +
+      'Перезапустите сервис: sudo systemctl restart attendance-web'));
+  }
   if (inSupport()) {
     const s = state.me.support;
     bar.append(h('div', { class: 'banner support' },
@@ -266,6 +270,7 @@ pages.server = async () => {
       h('p', { class: 'hint' }, `Ваших чатов уведомлений платформы: ${tg.platform_chats}.`),
       tg.platform_chats ? null : h('div', { class: 'alert warn' }, 'Подключите уведомления: профиль (правый верхний угол) → «Уведомления платформы в Telegram».')),
     panel('Версия', v.sha ? h('p', {}, h('code', {}, v.sha.slice(0, 10)), v.date ? ' · ' + fmtDateTime(v.date) : '') : empty('нет данных'),
+      v.restart_needed ? h('div', { class: 'alert bad' }, 'Скачана новая версия, но сервер не перезапущен: ', h('code', {}, 'sudo systemctl restart attendance-web')) : null,
       h('button', { class: 'btn secondary small', type: 'button', onclick: () => navigate('updates') }, 'Проверить обновления'))),
   panel('Что приходит вам в Telegram', h('ul', { class: 'steps' },
     h('li', {}, 'Сервер запущен (после перезагрузки или обновления).'),

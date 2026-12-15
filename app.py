@@ -7,6 +7,8 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import gzip
+import hashlib
 import hmac
 import json
 import logging
@@ -50,7 +52,10 @@ STATIC = {'/': 'landing.html', '/landing.css': 'landing.css', '/landing.js': 'la
 CONTENT_TYPES = {'html': 'text/html; charset=utf-8', 'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8',
                  'jpg': 'image/jpeg', 'webp': 'image/webp', 'png': 'image/png'}
 IMAGE_PATH = re.compile(r'/img/[a-z0-9-]{1,64}\.(jpg|webp|png)')
-PAGE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
+COMPRESSIBLE = ('html', 'js', 'css')
+GZIP_MIN = 1400               # smaller bodies fit in one TCP packet anyway
+DRAIN_MAX = 32 * 1024 * 1024  # an unread request body up to this size is read and dropped before an error answer
+PAGE_CSP =("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
             "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
 
@@ -77,6 +82,33 @@ class LoginThrottle:
                 self.failures.clear()
 
 
+def load_web_assets(web=ROOT / 'web'):
+    """The UI is read into memory once, at start. A `git pull` without a restart used to serve the NEW
+    pages to the OLD running API: new buttons then failed with "Not found". Now the UI always matches the code
+    that runs, and the panel says a restart is needed (see code_version). Text files are gzipped once here."""
+    assets = {}
+    for path in sorted([*web.glob('*'), *(web / 'img').glob('*')]):
+        ext = path.suffix[1:]
+        if not path.is_file() or ext not in CONTENT_TYPES:
+            continue
+        data = path.read_bytes()
+        packed = gzip.compress(data, 9, mtime=0) if ext in COMPRESSIBLE and len(data) >= GZIP_MIN else None
+        etag = '"' + hashlib.sha256(data).hexdigest()[:20] + '"'
+        assets[path.relative_to(web).as_posix()] = (data, packed, etag, CONTENT_TYPES[ext])
+    return assets
+
+
+def code_version():
+    """Commit of the code on disk (git clone), else the newest .py change: compared with the value taken at start."""
+    sha = updates.git_head()
+    if sha:
+        return sha
+    try:
+        return str(max(p.stat().st_mtime_ns for p in ROOT.glob('*.py')))
+    except (OSError, ValueError):
+        return None
+
+
 class ApiServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
@@ -90,6 +122,8 @@ class ApiServer(ThreadingHTTPServer):
 
     def __init__(self, address, store: Store, secure_cookies=False, trust_proxy=False):
         self.store = store
+        self.assets = load_web_assets()
+        self.started_code = code_version()
         self.secure_cookies = secure_cookies
         self.trust_proxy = trust_proxy
         self.throttle = LoginThrottle()
@@ -147,12 +181,45 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.secure_cookies:
             self.send_header('Strict-Transport-Security', 'max-age=31536000')
 
+    def accepts_gzip(self):
+        return 'gzip' in self.headers.get('Accept-Encoding', '').lower()
+
+    def discard_body(self):
+        """Answering before the request body was read (401, 404, too large...) and then closing the socket makes
+        the OS reset the connection: the browser shows "Failed to fetch" instead of our error. Read it first."""
+        if getattr(self, 'body_consumed', True):
+            return
+        self.body_consumed = True
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            return
+        if not 0 < length <= DRAIN_MAX or self.headers.get('Transfer-Encoding'):
+            return
+        try:
+            while length > 0:
+                chunk = self.rfile.read(min(1 << 16, length))
+                if not chunk:
+                    return
+                length -= len(chunk)
+        except OSError:
+            return
+
     def respond(self, status, data, headers=None):
+        self.discard_body()
         body = json.dumps(data, ensure_ascii=False).encode('utf-8')
+        # GET lists (attendance, events, students) shrink 5-10x. Never answers that carry a secret (BREACH).
+        packed = (self.command == 'GET' and len(body) >= GZIP_MIN and self.accepts_gzip()
+                  and not (isinstance(data, dict) and ('csrf' in data or 'token' in data)))
+        if packed:
+            body = gzip.compress(body, 5)
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('Vary', 'Accept-Encoding')
+        if packed:
+            self.send_header('Content-Encoding', 'gzip')
         self.common_headers()
         for name, value in (headers or {}).items():
             self.send_header(name, value)
@@ -160,11 +227,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'HEAD':
             self.wfile.write(body)
 
-    def send_bytes(self, data, content_type, csp=PAGE_CSP, cache='no-store'):
+    def send_bytes(self, data, content_type, csp=PAGE_CSP, cache='no-store', headers=None):
         self.send_response(200)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', cache)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.common_headers(csp)
         self.end_headers()
         if self.command != 'HEAD':
@@ -197,6 +266,7 @@ class Handler(BaseHTTPRequestHandler):
             raise InputError('Invalid Content-Length') from None
         if length < 0 or length > limit:
             raise InputError('Тело запроса слишком большое')
+        self.body_consumed = True
         if raw:
             data = bytearray()
             while len(data) < length:
@@ -246,6 +316,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self, method):
         path = urlsplit(self.path).path
+        self.body_consumed = method not in ('POST', 'PUT', 'DELETE')
         try:
             if method == 'GET' and path in STATIC:
                 return self.static(STATIC[path])
@@ -337,11 +408,22 @@ class Handler(BaseHTTPRequestHandler):
     def actor(self):
         return self.user
 
-    def static(self, name, cache='no-store'):
-        path = ROOT / 'web' / name
-        if not path.is_file():
+    def static(self, name, cache='no-cache'):
+        """From memory (load_web_assets). no-cache + ETag: the browser revalidates and gets a tiny 304."""
+        asset = self.server.assets.get(name)
+        if asset is None:
             return self.respond(404, {'error': 'Not found'})
-        self.send_bytes(path.read_bytes(), CONTENT_TYPES[path.suffix[1:]], cache=cache)
+        data, packed, etag, content_type = asset
+        headers = {'ETag': etag, 'Vary': 'Accept-Encoding'}
+        if etag in self.headers.get('If-None-Match', ''):
+            self.send_response(304)
+            for header, value in [*headers.items(), ('Cache-Control', cache)]:
+                self.send_header(header, value)
+            self.end_headers()
+            return None
+        if packed and self.accepts_gzip():
+            data, headers['Content-Encoding'] = packed, 'gzip'
+        self.send_bytes(data, content_type, cache=cache, headers=headers)
 
 
 # ============================================================== auth & profile
@@ -383,6 +465,8 @@ def me(h: Handler):
     data = {'user': _me(user), 'csrf': user['csrf'], 'timezone': TZ_NAME, 'today': local_today()}
     store = h.server.store
     data['bot'] = store.get_setting('telegram_bot_username') if store.get_setting('telegram_enabled') == '1' else None
+    if user['role'] == 'superadmin':
+        data['restart_needed'] = bool((_running_version(h.server) or {}).get('restart_needed'))
     if user.get('support_school_id'):
         school = h.server.store.get_school(user['support_school_id'])
         data['user']['support'].update(school_name=school['name'], client_kind=school['client_kind'],
@@ -934,7 +1018,19 @@ def telegram_staff_link(h):
 # ============================================================== platform updates (superadmin)
 @route('GET', r'/api/updates', 'super')
 def updates_status(h):
-    return {'status': updates.status(h.server.store), 'installed': updates.installed()}
+    return {'status': updates.status(h.server.store), 'installed': _running_version(h.server)}
+
+
+def _running_version(server):
+    """installed() reads the commit on disk; after `git pull` without a restart that is not the code that runs."""
+    info = updates.installed()
+    on_disk = code_version()
+    restart = bool(server.started_code and on_disk and on_disk != server.started_code)
+    if info and restart and updates.SHA_RE.fullmatch(server.started_code or ''):
+        info = {**info, 'sha': server.started_code, 'on_disk': on_disk}
+    if info is None:
+        return {'restart_needed': True} if restart else None
+    return {**info, 'restart_needed': restart}
 
 
 @route('POST', r'/api/updates/check', 'super')
@@ -1025,7 +1121,7 @@ def payment_delete(h, pid):
 
 @route('GET', r'/api/platform/health', 'super')
 def platform_health(h):
-    return billing.health(h.server.store, getattr(h.server, 'bot', None), updates.installed())
+    return billing.health(h.server.store, getattr(h.server, 'bot', None), _running_version(h.server))
 
 
 @route('POST', r'/api/support/(\d{1,9})', 'super')

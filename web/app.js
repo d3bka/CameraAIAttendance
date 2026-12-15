@@ -64,11 +64,14 @@ async function api(path, method = 'GET', data) {
   const opts = { method, headers: {}, credentials: 'same-origin' };
   if (method !== 'GET') opts.headers['X-CSRF-Token'] = state.csrf;
   if (data !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(data); }
-  const response = await fetch(path, opts);
+  let response;
+  try { response = await fetch(path, opts); }
+  catch { throw new Error('Нет связи с сервером. Проверьте интернет и обновите страницу.'); }
   let json = {};
   try { json = await response.json(); } catch { /* empty */ }
   if (response.status === 401 && path !== '/api/login') { showLogin(); throw new Error('Сессия истекла, войдите снова'); }
-  if (!response.ok) throw new Error(json.error || `HTTP ${response.status}`);
+  if (response.status === 404 && json.error === 'Not found') throw new Error('Сервер не знает эту функцию — похоже, он не перезапущен после обновления.');
+  if (!response.ok) throw new Error(json.error || (response.status >= 502 ? 'Сервер перезапускается или недоступен — попробуйте через минуту.' : `HTTP ${response.status}`));
   return json;
 }
 
@@ -143,6 +146,7 @@ async function boot() {
     const me = await api('/api/me');
     if (!me.user) { showLogin(); return; }
     state.me = me.user; state.csrf = me.csrf; state.today = me.today;
+    state.bot = me.bot || null; state.restartNeeded = !!me.restart_needed;
   } catch { showLogin(); return; }
   $('login-view').hidden = true;
   $('app-view').hidden = false;

@@ -7,7 +7,10 @@ function updatesView(data) {
   const s = data.status;
   const inst = data.installed;
   const rows = [];
-  if (!inst) return panel(null, h('div', { class: 'alert bad' }, 'Файл UPSTREAM.json отсутствует — проверка обновлений выключена.'));
+  const restart = inst && inst.restart_needed ? h('div', { class: 'alert bad' },
+    'Новая версия уже скачана (git pull), но сервер работает на старой. Перезапустите сервис: ', h('code', {}, 'sudo systemctl restart attendance-web')) : null;
+  if (!inst || !inst.repo) return panel(null, restart, h('div', { class: 'alert bad' }, 'Файл UPSTREAM.json отсутствует — проверка обновлений выключена.'));
+  if (restart) rows.push(restart);
   rows.push(h('p', {}, 'Репозиторий: ', h('code', {}, `${inst.repo} (${inst.branch})`), ' · установлена версия ', h('code', {}, inst.sha.slice(0, 7))));
   if (!s) rows.push(h('div', { class: 'alert' }, 'Проверки ещё не было. Первая — через минуту после запуска сервера, затем каждые 6 часов.'));
   else {
