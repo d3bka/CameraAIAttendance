@@ -28,7 +28,12 @@ function camSource(c) {
   return ['—', 'не задан (или в файле воркера)'];
 }
 
-const slug = text => (text || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'cam';
+/* Cyrillic names ("Кабинет 5-А") used to lose every letter and all became "5" -> duplicate-key errors. */
+const TRANSLIT = { а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'zh', з: 'z', и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n',
+  о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'x', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu',
+  я: 'ya', ў: 'o', қ: 'q', ғ: 'g', ҳ: 'h' };
+const slug = text => [...(text || '').toLowerCase()].map(c => TRANSLIT[c] ?? c).join('')
+  .replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'cam';
 const guessKind = name => /vixod|vyhod|exit|выход/i.test(name) ? 'exit' : /vxod|kpp|vorota|entry|вход|кпп/i.test(name) ? 'entry' : 'observe';
 
 pages.cameras = async () => {
