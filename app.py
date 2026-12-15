@@ -32,6 +32,7 @@ envfile.load()  # .env must be applied before core reads ATTENDANCE_TZ at import
 import billing
 import imports
 import nvr
+import schedule_import
 import staff_import
 import summaries
 import telegram_bot
@@ -48,7 +49,7 @@ LOG = logging.getLogger('attendance')
 STATIC = {'/': 'landing.html', '/landing.css': 'landing.css', '/landing.js': 'landing.js',
           '/app': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/features.js': 'features.js',
           '/staff.js': 'staff.js', '/updates.js': 'updates.js', '/cameras.js': 'cameras.js', '/platform.js': 'platform.js',
-          '/live.js': 'live.js', '/style.css': 'style.css'}
+          '/live.js': 'live.js', '/schedule.js': 'schedule.js', '/style.css': 'style.css'}
 CONTENT_TYPES = {'html': 'text/html; charset=utf-8', 'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8',
                  'jpg': 'image/jpeg', 'webp': 'image/webp', 'png': 'image/png'}
 IMAGE_PATH = re.compile(r'/img/[a-z0-9-]{1,64}\.(jpg|webp|png)')
@@ -850,6 +851,42 @@ def students_bulk(h, sid):
 @route('POST', r'/api/s/(\d{1,9})/lessons/copy-day', 'admin')
 def lessons_copy_day(h, sid):
     return h.server.store.copy_schedule_day(sid, h.body, h.actor())
+
+
+@route('GET', r'/api/s/(\d{1,9})/bells', 'staff')
+def bells_get(h, sid):
+    return h.server.store.get_bells(sid)
+
+
+@route('PUT', r'/api/s/(\d{1,9})/bells', 'admin')
+def bells_set(h, sid):
+    return h.server.store.set_bells(sid, h.body, h.actor())
+
+
+@route('POST', r'/api/s/(\d{1,9})/lessons/generate', 'admin')
+def lessons_generate(h, sid):
+    return h.server.store.generate_schedule(sid, h.body, h.actor(), dry_run=h.body.get('dry_run', True) is not False)
+
+
+@route('POST', r'/api/s/(\d{1,9})/import/schedule', 'admin', limit=MAX_IMPORT_BODY)
+def import_schedule(h, sid):
+    lessons, errors, fmt = schedule_import.parse_schedule(str(h.body.get('filename', '')), _decode_upload(h))
+    result = h.server.store.import_schedule(sid, lessons, h.actor(), dry_run=h.body.get('dry_run', True) is not False)
+    result['errors'] = errors + result['errors']
+    result['format'] = fmt
+    return result
+
+
+@route('GET', r'/api/import/schedule-template.csv', 'session')
+def schedule_template(h):
+    h.send_bytes(schedule_import.TEMPLATE_CSV.encode('utf-8'), 'text/csv; charset=utf-8', csp="default-src 'none'")
+
+
+@route('GET', r'/api/s/(\d{1,9})/export/schedule.csv', 'staff')
+def export_schedule(h, sid):
+    header, rows = h.server.store.export_schedule(sid)
+    h.send_bytes(imports.csv_bytes(header, rows), 'text/csv; charset=utf-8', csp="default-src 'none'",
+                 headers={'Content-Disposition': 'attachment; filename="raspisanie.csv"'})
 
 
 @route('GET', r'/api/s/(\d{1,9})/export/attendance.csv', 'staff')

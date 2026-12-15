@@ -22,6 +22,8 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import schedule_import
+
 
 def _load_tz():
     name = os.environ.get('ATTENDANCE_TZ', 'Asia/Tashkent')
@@ -333,6 +335,7 @@ CREATE TABLE IF NOT EXISTS schools (
     contact_phone TEXT NOT NULL DEFAULT '',
     notify_mode TEXT NOT NULL DEFAULT 'late',
     staff_digest INTEGER NOT NULL DEFAULT 1,
+    bells TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS payments (
@@ -599,6 +602,8 @@ class Store:
                 # clients that existed before billing get a trial period instead of being blocked on upgrade
                 db.execute('UPDATE schools SET paid_until=? WHERE paid_until IS NULL',
                            ((datetime.now(TZ).date() + timedelta(days=TRIAL_DAYS)).isoformat(),))
+            if 'bells' not in school_cols:
+                db.execute("ALTER TABLE schools ADD COLUMN bells TEXT NOT NULL DEFAULT ''")
             if 'phone' not in {r['name'] for r in db.execute('PRAGMA table_info(students)')}:
                 db.execute("ALTER TABLE students ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
             if 'support_school_id' not in {r['name'] for r in db.execute('PRAGMA table_info(sessions)')}:
@@ -2356,6 +2361,206 @@ class Store:
                                                              l['teacher'], l['camera_id'], iso(now_utc())))
             self._audit(db, actor, sid, 'lesson.copy_day', f'class={cid} {src} -> {targets}')
         return {'copied_to': targets, 'lessons': len(lessons)}
+
+    # ------------------------------------------------------------------ schedule without manual entry
+    DEFAULT_BELLS = (('08:00', '08:45'), ('08:50', '09:35'), ('09:45', '10:30'), ('10:45', '11:30'),
+                     ('11:35', '12:20'), ('12:25', '13:10'), ('13:15', '14:00'))
+    CLASS_IN_TEXT = re.compile(r'(?<!\d)(\d{1,2})\s*[-–]?\s*["«]?([A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ])["»]?(?![A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ])')
+
+    @staticmethod
+    def _bells(school):
+        out = []
+        for part in (school['bells'] or '').split(','):
+            a, _, b = part.partition('-')
+            if HHMM_RE.fullmatch(a) and HHMM_RE.fullmatch(b):
+                out.append((a, b))
+        return out or list(Store.DEFAULT_BELLS)
+
+    def get_bells(self, sid):
+        with self.connect() as db:
+            school = self._school(db, sid)
+        return {'bells': [{'start': a, 'end': b} for a, b in self._bells(school)], 'custom': bool(school['bells'])}
+
+    def set_bells(self, sid, payload, actor=None):
+        items = payload.get('bells')
+        if not isinstance(items, list) or not 1 <= len(items) <= schedule_import.MAX_PERIODS:
+            raise InputError(f'Звонки: от 1 до {schedule_import.MAX_PERIODS} уроков')
+        parts, prev_end = [], None
+        for i, it in enumerate(items, start=1):
+            it = it if isinstance(it, dict) else {}
+            a, b = require_hhmm(it.get('start'), f'Урок {i}: начало'), require_hhmm(it.get('end'), f'Урок {i}: конец')
+            if b <= a:
+                raise InputError(f'Урок {i}: конец должен быть позже начала')
+            if prev_end and a < prev_end:
+                raise InputError(f'Урок {i} начинается раньше, чем заканчивается урок {i - 1}')
+            prev_end = b
+            parts.append(f'{a}-{b}')
+        with self.connect() as db:
+            self._school(db, sid)
+            db.execute('UPDATE schools SET bells=? WHERE id=?', (','.join(parts), sid))
+            self._audit(db, actor, sid, 'bells.update', ','.join(parts))
+        return self.get_bells(sid)
+
+    def _schedule_context(self, db, sid):
+        """Classes by normalized name, and the classroom camera to use for a room / for a class."""
+        key = schedule_import.class_key
+        classes = {}
+        for r in db.execute("SELECT id,name FROM classes WHERE school_id=? AND kind='class' ORDER BY name", (sid,)):
+            classes.setdefault(key(r['name']), dict(r))
+        cameras = {r['id']: dict(r) for r in db.execute("SELECT id,name,room FROM cameras WHERE school_id=? AND kind='classroom' "
+                                                        'ORDER BY id', (sid,))}
+        by_room, by_class = {}, {}
+        for c in cameras.values():
+            rk = schedule_import.room_key(c['room'])
+            if rk:
+                by_room.setdefault(rk, c['id'])
+            for text in (c['room'], c['name']):
+                for m in self.CLASS_IN_TEXT.finditer(text or ''):
+                    by_class.setdefault(key(m.group(1) + m.group(2)), c['id'])
+        totals = dict(db.execute('SELECT class_id,COUNT(*) FROM lessons WHERE school_id=? GROUP BY class_id', (sid,)).fetchall())
+        usual = {}  # the camera a class already has for at least half of its lessons = its home room
+        for r in db.execute('SELECT class_id,camera_id,COUNT(*) AS n FROM lessons WHERE school_id=? AND camera_id IS NOT NULL '
+                            'GROUP BY class_id,camera_id ORDER BY n DESC', (sid,)):
+            if r['class_id'] not in usual and r['n'] * 2 >= totals.get(r['class_id'], 0):
+                usual[r['class_id']] = r['camera_id']
+        return {'classes': classes, 'cameras': cameras, 'by_room': by_room, 'by_class': by_class, 'usual': usual}
+
+    @staticmethod
+    def _home_camera(ctx, cls):
+        return ctx['by_class'].get(schedule_import.class_key(cls['name'])) or ctx['usual'].get(cls['id'])
+
+    def _write_week(self, db, sid, plan):
+        """plan: {class_id: [lesson dicts]} - each listed class gets exactly these lessons (its old week is replaced)."""
+        created = iso(now_utc())
+        for cid, items in plan.items():
+            db.execute('DELETE FROM lessons WHERE school_id=? AND class_id=?', (sid, cid))
+            db.executemany('INSERT INTO lessons(school_id,class_id,weekday,start_time,end_time,subject,teacher,camera_id,created_at) '
+                           'VALUES(?,?,?,?,?,?,?,?,?)', [(sid, cid, l['weekday'], l['start'], l['end'], l['subject'], l['teacher'],
+                                                         l['camera_id'], created) for l in items])
+
+    def _schedule_summary(self, ctx, plan):
+        names = {c['id']: c['name'] for c in ctx['classes'].values()}
+        classes = []
+        for cid, items in sorted(plan.items(), key=lambda kv: names.get(kv[0], '')):
+            cams = sorted({ctx['cameras'][l['camera_id']]['name'] for l in items if l['camera_id'] in ctx['cameras']})
+            classes.append({'id': cid, 'name': names.get(cid, '?'), 'lessons': len(items), 'days': len({l['weekday'] for l in items}),
+                            'without_camera': sum(l['camera_id'] is None for l in items), 'cameras': cams})
+        preview = [{'class': names.get(cid, '?'), 'weekday': l['weekday'], 'start': l['start'], 'end': l['end'],
+                    'subject': l['subject'], 'teacher': l['teacher'],
+                    'camera': ctx['cameras'][l['camera_id']]['name'] if l['camera_id'] in ctx['cameras'] else ''}
+                   for cid, items in sorted(plan.items(), key=lambda kv: names.get(kv[0], '')) for l in items]
+        return {'classes': classes, 'total': len(preview), 'without_camera': sum(c['without_camera'] for c in classes),
+                'preview': preview[:60]}
+
+    def import_schedule(self, sid, lessons, actor=None, dry_run=True):
+        """lessons: parsed by schedule_import. Lesson numbers without times take the school's bells; each class found
+        in the file gets its whole week replaced; classes not in the file stay untouched."""
+        with self.connect() as db:
+            school = self._school(db, sid)
+            ctx = self._schedule_context(db, sid)
+        bells = self._bells(school)
+        slots, errors, unknown, used_bells = {}, [], {}, False
+        for l in lessons:
+            cls = ctx['classes'].get(schedule_import.class_key(l['class']))
+            if cls is None:
+                unknown[l['class']] = unknown.get(l['class'], 0) + 1
+                continue
+            start, end = l['start'], l['end']
+            if not (start and end):
+                if l['period'] and l['period'] <= len(bells):
+                    start, end = bells[l['period'] - 1]
+                    used_bells = True
+                else:
+                    errors.append({'row': l['row'], 'error': f"{l['class']}: урок №{l['period']} — нет такого урока в звонках"})
+                    continue
+            if end <= start:
+                errors.append({'row': l['row'], 'error': f"{l['class']}: конец урока {end} раньше начала {start}"})
+                continue
+            camera_id = ctx['by_room'].get(schedule_import.room_key(l['room'])) if l['room'] else None
+            camera_id = camera_id or self._home_camera(ctx, cls)
+            slot = slots.setdefault(cls['id'], {}).get((l['weekday'], start, end))
+            if slot:  # the class is split into groups for this lesson: one lesson with both subjects
+                if l['subject'] not in slot['subject'].split(' / '):
+                    slot['subject'] = (slot['subject'] + ' / ' + l['subject'])[:80]
+                if l['teacher'] and l['teacher'] not in slot['teacher']:
+                    slot['teacher'] = ', '.join(x for x in (slot['teacher'], l['teacher']) if x)[:120]
+                slot['camera_id'] = slot['camera_id'] or camera_id
+                continue
+            slots[cls['id']][(l['weekday'], start, end)] = {'row': l['row'], 'weekday': l['weekday'], 'start': start, 'end': end,
+                                                            'subject': l['subject'] or 'Урок', 'teacher': l['teacher'],
+                                                            'camera_id': camera_id}
+        plan = {}
+        for cid, by_slot in slots.items():
+            items = []
+            for les in sorted(by_slot.values(), key=lambda x: (x['weekday'], x['start'])):
+                prev = items[-1] if items else None
+                if prev and prev['weekday'] == les['weekday'] and les['start'] < prev['end']:
+                    errors.append({'row': les['row'], 'error': f"урок {les['start']}–{les['end']} пересекается с "
+                                                               f"«{prev['subject']}» {prev['start']}–{prev['end']}"})
+                    continue
+                items.append(les)
+            plan[cid] = items
+        summary = self._schedule_summary(ctx, plan)
+        summary.update({'unknown_classes': [{'name': k, 'lessons': v} for k, v in sorted(unknown.items())],
+                        'errors': errors, 'used_bells': used_bells, 'bells': [{'start': a, 'end': b} for a, b in bells]})
+        if dry_run or not plan:
+            return summary
+        with self.connect() as db:
+            self._write_week(db, sid, plan)
+            self._audit(db, actor, sid, 'lesson.import', f"classes={len(plan)} lessons={summary['total']}")
+        summary['applied'] = True
+        return summary
+
+    def generate_schedule(self, sid, payload, actor=None, dry_run=True):
+        """'Урок 1..N' every chosen weekday for the chosen classes at the school's bell times, camera matched to the class."""
+        weekdays = payload.get('weekdays')
+        if not isinstance(weekdays, list) or not weekdays:
+            raise InputError('Выберите учебные дни')
+        weekdays = sorted({require_int(d, 'День', 1, 7) for d in weekdays})
+        with self.connect() as db:
+            school = self._school(db, sid)
+            ctx = self._schedule_context(db, sid)
+        bells = self._bells(school)
+        per_day = require_int(payload.get('lessons_per_day'), 'Уроков в день', 1, len(bells))
+        wanted = payload.get('class_ids', 'all')
+        by_id = {c['id']: c for c in ctx['classes'].values()}
+        if wanted == 'all':
+            chosen = list(by_id.values())
+        elif isinstance(wanted, list) and wanted:
+            ids = {require_int(c, 'Класс', 1, 2**31) for c in wanted}
+            missing = ids - set(by_id)
+            if missing:
+                raise NotFound('Класс не найден')
+            chosen = [by_id[i] for i in sorted(ids)]
+        else:
+            raise InputError('Выберите классы')
+        if not chosen:
+            raise InputError('В школе ещё нет классов — сначала импортируйте учеников')
+        plan = {}
+        for cls in chosen:
+            cam = self._home_camera(ctx, cls)
+            plan[cls['id']] = [{'weekday': d, 'start': a, 'end': b, 'subject': f'Урок {n}', 'teacher': '', 'camera_id': cam}
+                               for d in weekdays for n, (a, b) in enumerate(bells[:per_day], start=1)]
+        summary = self._schedule_summary(ctx, plan)
+        summary['bells'] = [{'start': a, 'end': b} for a, b in bells[:per_day]]
+        if dry_run:
+            return summary
+        with self.connect() as db:
+            self._write_week(db, sid, plan)
+            self._audit(db, actor, sid, 'lesson.generate', f'classes={len(plan)} days={weekdays} per_day={per_day}')
+        summary['applied'] = True
+        return summary
+
+    def export_schedule(self, sid):
+        """The whole school's week in the same columns the import reads (edit in Excel -> upload back)."""
+        header = ['класс', 'день', 'урок', 'время', 'предмет', 'учитель', 'кабинет']
+        lessons = sorted(self.list_lessons(sid), key=lambda l: (l['class_name'], l['weekday'], l['start_time']))
+        rows, counter = [], {}
+        for l in lessons:
+            n = counter[(l['class_id'], l['weekday'])] = counter.get((l['class_id'], l['weekday']), 0) + 1
+            rows.append([l['class_name'], schedule_import.DAY_SHORT[l['weekday']], n, f"{l['start_time']}-{l['end_time']}",
+                         l['subject'], l['teacher'], l['room'] or ''])
+        return header, rows
 
     # ------------------------------------------------------------------ export
     STATUS_LETTER = {'present': 'П', 'late': 'О', 'absent': 'Н', 'excused': 'У', 'not_seen': '?', 'no_data': '-',
