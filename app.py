@@ -10,6 +10,7 @@ import binascii
 import gzip
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -675,17 +676,46 @@ def nvr_delete(h, sid, nid):
 
 @route('GET', r'/api/s/(\d{1,9})/nvrs/(\d{1,9})/channels', 'admin')
 def nvr_channels(h, sid, nid):
-    rec = h.server.store.nvr_secret(sid, nid)
-    args = (rec['host'], rec['http_port'], rec['username'], rec['password'])
-    try:
-        info = nvr.device_info(*args)
-        channels = nvr.list_channels(*args)
-    except nvr.NvrError as exc:
-        raise InputError(str(exc)) from None
-    used = {(c['nvr_id'], c['nvr_channel']): c['name'] for c in h.server.store.list_cameras(sid) if c['nvr_id']}
-    for ch in channels:
+    """Recorder channels. The recorder is usually in the school's LAN, out of reach of a cloud platform, so when the
+    school's AI worker is online it does the scan (the panel polls: state=waiting -> ready); otherwise we try directly."""
+    store = h.server.store
+    rec = store.nvr_secret(sid, nid)
+    worker = store.worker_status(sid)
+    if worker == 'ready':
+        if h.query('fresh'):
+            store.request_nvr_scan(sid, nid)
+            return {'state': 'waiting', 'via': 'worker'}
+        data, waiting = store.get_nvr_scan(sid, nid)
+        if data is None:
+            if not waiting:
+                store.request_nvr_scan(sid, nid)
+            return {'state': 'waiting', 'via': 'worker'}
+        if data['error']:
+            raise InputError(data['error'] + ' (проверка с компьютера AI в школе)')
+        data, via = dict(data, channels=[dict(c) for c in data['channels']]), 'worker'
+    else:
+        try:
+            data, via = nvr.scan(rec['host'], rec['http_port'], rec['username'], rec['password']), 'platform'
+        except nvr.NvrError as exc:
+            msg = str(exc)
+            if 'недоступен' in msg and _is_private(rec['host']):
+                msg += ('. Это адрес локальной сети школы, платформа до него не достаёт. '
+                        + ('AI-воркер школы подключён, но старой версии: обновите его (git pull) и перезапустите — '
+                           'тогда каналы будут читаться через него.' if worker == 'old' else
+                           'Запустите AI-воркер на компьютере в школе — каналы будут читаться через него.'))
+            raise InputError(msg) from None
+    used = {(c['nvr_id'], c['nvr_channel']): c['name'] for c in store.list_cameras(sid) if c['nvr_id']}
+    for ch in data['channels']:
         ch['camera'] = used.get((nid, ch['channel']))
-    return {'device': info, 'channels': channels, 'stream_encrypted': nvr.stream_encrypted(*args)}
+    return {'state': 'ready', 'via': via, 'device': data['device'], 'channels': data['channels'],
+            'stream_encrypted': data['stream_encrypted']}
+
+
+def _is_private(host):
+    try:
+        return ipaddress.ip_address(host).is_private
+    except ValueError:
+        return not ('.' in host and not host.endswith(('.local', '.lan')))  # bare names resolve only inside the LAN
 
 
 @route('GET', r'/api/s/(\d{1,9})/lessons', 'staff')
@@ -1281,8 +1311,16 @@ def worker_cameras(h):
 
 @route('GET', r'/api/worker/requests', 'token')
 def worker_requests(h):
-    return {'snapshot': h.server.store.pending_snapshot_requests(h.token_sid),
-            'live': h.server.store.live_requests(h.token_sid)}
+    store = h.server.store
+    store.worker_polled(h.token_sid, (h.query('caps') or '').split(','))
+    return {'snapshot': store.pending_snapshot_requests(h.token_sid),
+            'live': store.live_requests(h.token_sid),
+            'nvr_scan': store.pending_nvr_scans(h.token_sid)}
+
+
+@route('POST', r'/api/worker/nvr-scan', 'token', limit=512 * 1024)
+def worker_nvr_scan(h):
+    return h.server.store.store_nvr_scan(h.token_sid, h.body)
 
 
 @route('POST', r'/api/worker/live', 'token', limit=1024 * 1024, raw=True)

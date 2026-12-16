@@ -93,3 +93,10 @@ def sdk_url(host, sdk_port, http_port, user, password, channel, stream='main'):
 
 def redact(url):
     return re.sub(r'((?:rtsps?|hik)://[^:/@\s]+:)[^/\s]*@', r'\1***@', url or '')  # up to the LAST '@' before the path
+
+
+def scan(host, port, user, password):
+    """Everything the panel's «Каналы» dialog needs, in one call. Raises NvrError."""
+    return {'device': device_info(host, port, user, password),
+            'channels': list_channels(host, port, user, password),
+            'stream_encrypted': stream_encrypted(host, port, user, password)}

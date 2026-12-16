@@ -511,6 +511,8 @@ class Store:
         self._snapshots: dict = {}
         self._live: dict = {}         # (sid, camera_key) -> {'until', 'size'}: someone is watching right now
         self._live_frames: dict = {}  # (sid, camera_key) -> {'at', 'image'}: latest JPEG only, never on disk
+        self._nvr_jobs: dict = {}     # (sid, nvr_id) -> {'requested', 'result', 'at'}: «Каналы» scans done by the school worker
+        self._worker_polls: dict = {} # sid -> {'at', 'caps'}: when the school's AI worker last asked for work
         self.setup()
 
     def _open(self):
@@ -1406,6 +1408,78 @@ class Store:
                 self._snapshots.pop((sid, row['camera_key']), None)
                 snap = None
         return snap, waiting
+
+    # ------------------------------------------------------------------ NVR channel scan through the school's worker, memory only
+    # The recorder sits in the school's LAN (e.g. 10.10.2.250): a cloud platform cannot reach it, the worker can.
+    NVR_SCAN_TTL = timedelta(minutes=2)
+    WORKER_ONLINE = timedelta(seconds=30)
+
+    def worker_polled(self, sid, caps=()):
+        with self._snap_lock:
+            self._worker_polls[sid] = {'at': now_utc(), 'caps': set(caps)}
+
+    def worker_status(self, sid):
+        """'offline' | 'old' (online, but cannot scan recorders) | 'ready'."""
+        with self._snap_lock:
+            p = self._worker_polls.get(sid)
+        if not p or now_utc() - p['at'] > self.WORKER_ONLINE:
+            return 'offline'
+        return 'ready' if 'nvr_scan' in p['caps'] else 'old'
+
+    def request_nvr_scan(self, sid, nid):
+        self.nvr_secret(sid, nid)  # NotFound for another school's recorder
+        with self._snap_lock:
+            self._nvr_jobs[(sid, nid)] = {'requested': now_utc(), 'result': None, 'at': None}
+        return {'requested': True}
+
+    def pending_nvr_scans(self, sid):
+        """Recorders the panel is waiting for, with credentials: sent only to this school's worker token,
+        which already receives the camera URLs with the same passwords."""
+        cutoff = now_utc() - self.NVR_SCAN_TTL
+        with self._snap_lock:
+            ids = [nid for (s, nid), j in self._nvr_jobs.items() if s == sid and j['result'] is None and j['requested'] >= cutoff]
+        out = []
+        for nid in ids:
+            try:
+                rec = self.nvr_secret(sid, nid)
+            except NotFound:
+                continue
+            out.append({'nvr_id': nid, 'host': rec['host'], 'http_port': rec['http_port'],
+                        'username': rec['username'], 'password': rec['password']})
+        return out
+
+    def store_nvr_scan(self, sid, payload):
+        nid = require_int(payload.get('nvr_id'), 'nvr_id', 1, 2**31)
+        error = str(payload.get('error') or '')[:300]
+        result = {'error': error}
+        if not error:
+            device = payload.get('device') if isinstance(payload.get('device'), dict) else {}
+            chans = payload.get('channels') if isinstance(payload.get('channels'), list) else []
+            result['device'] = {k: str(device.get(k) or '')[:120] for k in ('deviceName', 'model', 'serialNumber', 'firmwareVersion')}
+            result['channels'] = [{'channel': int(c['channel']), 'name': str(c.get('name') or '')[:120],
+                                   'ip': str(c.get('ip') or '')[:64], 'online': c.get('online') if isinstance(c.get('online'), bool) else None,
+                                   'model': str(c.get('model') or '')[:120]}
+                                  for c in chans[:256] if isinstance(c, dict) and isinstance(c.get('channel'), int) and 0 < c['channel'] < 1000]
+            result['stream_encrypted'] = payload.get('stream_encrypted') is True
+        with self._snap_lock:
+            job = self._nvr_jobs.get((sid, nid))
+            if job is None:
+                return {'stored': False}
+            job['result'], job['at'] = result, now_utc()
+        return {'stored': True}
+
+    def get_nvr_scan(self, sid, nid):
+        """(result or None, waiting)."""
+        with self._snap_lock:
+            job = self._nvr_jobs.get((sid, nid))
+            if job is None:
+                return None, False
+            if job['result'] is not None:
+                return job['result'], False
+            if now_utc() - job['requested'] > self.NVR_SCAN_TTL:
+                del self._nvr_jobs[(sid, nid)]
+                return None, False
+            return None, True
 
     # ------------------------------------------------------------------ live view (1-2 fps through the school's AI worker), memory only
     def live_request(self, sid, cam_ids, size='small'):
