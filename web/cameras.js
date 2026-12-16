@@ -195,7 +195,18 @@ async function channelsDialog(ctx, n) {
   const box = h('div', {}, h('p', { class: 'hint' }, `Подключаемся к ${n.host}…`));
   openDialog('Каналы: ' + n.name, box);
   let r;
-  try { r = await api(sPath(`/nvrs/${n.id}/channels`)); } catch (e) { box.replaceChildren(h('div', { class: 'alert bad' }, e.message)); return; }
+  try {
+    // The recorder is usually in the school's LAN: the school's AI computer reads it and the panel waits for the answer.
+    r = await api(sPath(`/nvrs/${n.id}/channels?fresh=1`));
+    const until = Date.now() + 45000;
+    while (r.state === 'waiting') {
+      box.replaceChildren(h('p', { class: 'hint' }, `Компьютер AI в школе подключается к ${n.host}…`));
+      if (Date.now() > until) throw new Error('Компьютер AI в школе не ответил за 45 с. Проверьте, что AI-воркер запущен и видит регистратор.');
+      await new Promise(res => setTimeout(res, 1500));
+      if (!document.body.contains(box)) return;  // dialog closed
+      r = await api(sPath(`/nvrs/${n.id}/channels`));
+    }
+  } catch (e) { box.replaceChildren(h('div', { class: 'alert bad' }, e.message)); return; }
   const free = ctx.cameras.filter(c => !c.source_type);
   const rows = r.channels.map(ch => h('tr', {},
     h('td', {}, 'D' + ch.channel), h('td', {}, h('strong', {}, ch.name || '—'), h('div', { class: 'device-meta' }, ch.ip)),
@@ -205,7 +216,7 @@ async function channelsDialog(ctx, n) {
         { name: ch.name, room: ch.name, kind: guessKind(ch.name), camera_key: slug(ch.name), source_type: 'nvr', nvr_id: n.id, nvr_channel: ch.channel }) }, 'Добавить'),
       free.length ? linkSelect(free, n, ch) : null])));
   box.replaceChildren(
-    h('p', { class: 'hint' }, [r.device.model, r.device.deviceName, r.device.firmwareVersion].filter(Boolean).join(' · ')),
+    h('p', { class: 'hint' }, [r.device.model, r.device.deviceName, r.device.firmwareVersion, r.via === 'worker' ? 'через компьютер AI в школе' : null].filter(Boolean).join(' · ')),
     r.stream_encrypted && n.decoder !== 'sdk' ? h('div', { class: 'alert bad' }, 'На регистраторе включено шифрование потока (Hik-Connect): по RTSP AI получит искажённое (зелёное) видео. ',
       'Выберите декодер «SDK Hikvision» в настройках регистратора («Изменить») — ключ AI возьмёт с регистратора сам.') : null,
     r.stream_encrypted && n.decoder === 'sdk' ? h('div', { class: 'alert good' }, 'Шифрование потока включено, видео расшифровывает SDK Hikvision.') : null,

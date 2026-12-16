@@ -660,9 +660,16 @@ class Platform:
         return self.get_json('/api/worker/cameras').get('cameras', {})
 
     def requests_pending(self):
-        """{'snapshot': [camera_key], 'live': {camera_key: 'small'|'large'}} the panel is waiting for."""
-        data = self.get_json('/api/worker/requests')
-        return {'snapshot': data.get('snapshot', []), 'live': data.get('live', {})}
+        """{'snapshot': [camera_key], 'live': {camera_key: 'small'|'large'}, 'nvr_scan': [recorder]} the panel is waiting for.
+        caps tells the platform this worker can scan recorders in the school's LAN for it."""
+        data = self.get_json('/api/worker/requests?caps=nvr_scan')
+        return {'snapshot': data.get('snapshot', []), 'live': data.get('live', {}), 'nvr_scan': data.get('nvr_scan', [])}
+
+    def nvr_scan_result(self, payload):
+        try:
+            self.session.post(self.api + '/api/worker/nvr-scan', json=payload, timeout=20)
+        except requests.RequestException as exc:
+            LOG.warning('NVR scan upload failed: %s', type(exc).__name__)
 
     def live_frame(self, camera_key, jpeg_bytes):
         """One live-view frame (kept in server memory for seconds, never stored). False = nobody watches any more."""
@@ -1035,6 +1042,20 @@ class CameraWorker(threading.Thread):
                         'or move/zoom the camera closer to the desks.', self.camera_key, self.args.min_face)
 
 
+def scan_recorder(control, job):
+    """«Каналы» in the panel: the recorder is in this school's LAN, so the worker reads its channels for the platform."""
+    import nvr  # stdlib-only helper shipped with the platform
+    payload = {'nvr_id': job.get('nvr_id')}
+    try:
+        payload.update(nvr.scan(job['host'], job['http_port'], job['username'], job['password']))
+    except nvr.NvrError as exc:
+        payload['error'] = str(exc)
+    except (KeyError, TypeError, ValueError):
+        payload['error'] = 'Некорректные данные регистратора'
+    LOG.info('NVR %s scanned: %s', job.get('host'), payload.get('error') or f"{len(payload.get('channels', []))} channel(s)")
+    control.nvr_scan_result(payload)
+
+
 def send_snapshot(platform, camera_key, frame, faces, min_face, extra=None):
     """Downscaled frame with face boxes (green = big enough for recognition, red = too small), memory-only on the server."""
     preview = frame.copy()
@@ -1180,9 +1201,16 @@ def run(args):
                 workers[key] = (worker, src)
                 LOG.info('[%s] camera added: %s', key, redact(src) if not str(src).isdigit() else 'webcam')
 
+    nvr_scans = {}
+
     def serve_requests():
         """«Проверить» pressed in the panel: snapshot from a running camera, or a short one-off probe."""
         pending = control.requests_pending()
+        for job in pending.get('nvr_scan', []):
+            nid = job.get('nvr_id')
+            if nid not in nvr_scans or not nvr_scans[nid].is_alive():
+                nvr_scans[nid] = threading.Thread(target=scan_recorder, args=(control, job), daemon=True, name=f'nvr-scan-{nid}')
+                nvr_scans[nid].start()
         for key, size in pending['live'].items():
             entry = workers.get(key)
             if entry is not None:
