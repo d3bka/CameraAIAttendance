@@ -52,6 +52,17 @@ class LoadTest(unittest.TestCase):
                 self.assertEqual(os.environ['ENVTEST_B'], 'file')
                 self.assertEqual(applied, {'ENVTEST_B': 'file'})
 
+    def test_non_utf8_file_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / '.env'
+            p.write_bytes('ENVTEST_CP=1\nHIK_SDK_DIR=C:\\путь\n'.encode('cp1251'))
+            with mock.patch.dict(os.environ, {}, clear=False), mock.patch('locale.getpreferredencoding', return_value='cp1251'):
+                os.environ.pop('ENVTEST_CP', None)
+                os.environ.pop('HIK_SDK_DIR', None)
+                envfile.load(p)
+                self.assertEqual(os.environ['ENVTEST_CP'], '1')
+                self.assertEqual(os.environ['HIK_SDK_DIR'], 'C:\\путь')
+
     def test_missing_file_is_fine(self):
         self.assertEqual(envfile.load(Path(tempfile.gettempdir()) / 'no-such-dir' / '.env'), {})
 

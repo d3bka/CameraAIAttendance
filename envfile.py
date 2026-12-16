@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -44,9 +45,16 @@ def load(path: str | os.PathLike | None = None, override: bool = False) -> dict[
         return {}
     _loaded.add(str(env_path))
     try:
-        text = env_path.read_text(encoding='utf-8-sig')
+        raw = env_path.read_bytes()
     except OSError:
         return {}
+    try:
+        text = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        # Windows PowerShell 5 writes Add-Content / Set-Content in the ANSI code page: read it instead of crashing
+        import locale
+        text = raw.decode(locale.getpreferredencoding(False) or 'cp1251', errors='replace')
+        sys.stderr.write(f'{env_path}: not UTF-8, read in the system code page; save it as UTF-8\n')
     applied = {}
     for key, value in parse(text).items():
         if override or key not in os.environ:
