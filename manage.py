@@ -72,9 +72,9 @@ def cmd_worker_config(args):
     """Create a device token + a ready-to-fill config with every camera of the school."""
     store = open_store(args)
     school = store.get_school(args.school_id)
+    # Cameras are optional: the worker takes sources from the panel, and recorder channels are found through the
+    # worker itself («Каналы»), so a new school starts with an empty list.
     cameras = [c for c in store.list_cameras(args.school_id) if c['kind'] != 'observe']
-    if not cameras:
-        raise SystemExit('У школы нет камер (кроме «наблюдения»). Добавьте их в панели: «Камеры и AI».')
     out = Path(args.out) if args.out else ROOT / 'data' / f'cameras-school-{args.school_id}.json'
     if out.exists() and not args.force:
         raise SystemExit(f'{out} уже существует. Используйте --force, чтобы перезаписать (старый токен останется активным).')
@@ -88,7 +88,11 @@ def cmd_worker_config(args):
     out.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f"Школа: {school['name']}")
     print(f'Конфиг: {out}  (в .gitignore; содержит токен — не пересылайте его)')
-    print('Впишите RTSP-адрес каждой камеры (основной поток 1080p), затем:')
+    if cameras:
+        print('Камеры из панели воркер возьмёт сам. RTSP-адреса в конфиге нужны только для камер без источника в панели.')
+    else:
+        print('Камер пока нет: запустите воркер, затем в панели «Камеры и AI» → регистратор → «Каналы» → «Добавить».')
+    print('Скопируйте этот файл на компьютер AI в школе (папка data) и запустите:')
     print(f'  .venv\\Scripts\\python face_worker.py --config "{out}"')
     print('  или автозапуск: powershell -ExecutionPolicy Bypass -File scripts\\install_autostart.ps1')
 
