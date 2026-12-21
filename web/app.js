@@ -196,9 +196,37 @@ function allowed(page) {
   if (item[3] === 'admin') return isAdmin();
   return true;
 }
+const NAV_ICONS = {
+  overview: 'M10 3a7 7 0 1 0 7 7h-7zM12.5 2.6A7 7 0 0 1 17.4 7.5H12.5z',
+  attendance: 'M4 3h12v14H4zM7 7h6M7 10h6M7 13h4',
+  staff: 'M7 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM2 17c0-3 2-5 5-5s5 2 5 5M13 4a3 3 0 0 1 0 5M15 12c2 .5 3 2.5 3 5',
+  schedule: 'M3 5h14v12H3zM3 8.5h14M7 3v4M13 3v4',
+  students: 'M10 3 2 7l8 4 8-4zM5 9v4c0 1.5 2.2 3 5 3s5-1.5 5-3V9',
+  reviews: 'M10 4.5c-4 0-7 5.5-7 5.5s3 5.5 7 5.5 7-5.5 7-5.5-3-5.5-7-5.5zM10 12.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
+  cameras: 'M3 6h9v8H3zM12 9l5-3v8l-5-3',
+  live: 'M3 4h6v5H3zM11 4h6v5h-6zM3 11h6v5H3zM11 11h6v5h-6z',
+  events: 'M4 5h12M4 10h12M4 15h8',
+  notify: 'M17.5 3.5 2.5 9.3l5 1.9 1.9 5.3 2.8-3.3 3.7 2.7zM7.5 11.2l7-5.2',
+  telegram: 'M17.5 3.5 2.5 9.3l5 1.9 1.9 5.3 2.8-3.3 3.7 2.7zM7.5 11.2l7-5.2',
+  tokens: 'M12.5 3a4.5 4.5 0 0 0-4.3 5.8L3 14v3h3v-2h2v-2h2l1.2-1.2A4.5 4.5 0 1 0 12.5 3zM14 6.5v.1',
+  users: 'M10 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM4 17c0-3.3 2.7-5 6-5s6 1.7 6 5',
+  audit: 'M10 2.5 4 5v4.6c0 3.9 2.6 6.5 6 7.9 3.4-1.4 6-4 6-7.9V5zM7.5 10l1.8 1.8L13 8',
+  clients: 'M4 17V4h8v13M12 8h4v9M2 17h16M7 7h2M7 10h2M7 13h2',
+  schools: 'M4 17V4h8v13M12 8h4v9M2 17h16M7 7h2M7 10h2M7 13h2',
+  applications: 'M3 5h14v10H3zM3 5l7 6 7-6',
+  payments: 'M2.5 5h15v10h-15zM2.5 8.5h15M6 12h3',
+  server: 'M3 4h14v5H3zM3 11h14v5H3zM6 6.5v.1M6 13.5v.1',
+  updates: 'M16 10a6 6 0 1 1-1.8-4.3M16 3v3.5h-3.5',
+};
+function navIcon(page) {
+  const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg'), path = document.createElementNS(NS, 'path');
+  svg.setAttribute('class', 'ic'); svg.setAttribute('viewBox', '0 0 20 20'); svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', NAV_ICONS[page] || NAV_ICONS.events); svg.append(path);
+  return svg;
+}
 function buildNav() {
-  $('nav').replaceChildren(...NAV.filter(n => allowed(n[0])).map(([page, icon, label]) =>
-    h('button', { class: 'nav', 'data-page': page, type: 'button', onclick: () => navigate(page) }, h('span', {}, icon), label)));
+  $('nav').replaceChildren(...NAV.filter(n => allowed(n[0])).map(([page, , label]) =>
+    h('button', { class: 'nav', 'data-page': page, type: 'button', onclick: () => navigate(page) }, navIcon(page), h('span', {}, label))));
 }
 async function navigate(page) {
   if (!allowed(page)) page = 'overview';

@@ -51,6 +51,7 @@ STATIC = {'/': 'landing.html', '/landing.css': 'landing.css', '/landing.js': 'la
           '/app': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/features.js': 'features.js',
           '/staff.js': 'staff.js', '/updates.js': 'updates.js', '/cameras.js': 'cameras.js', '/platform.js': 'platform.js',
           '/live.js': 'live.js', '/schedule.js': 'schedule.js', '/style.css': 'style.css',
+          '/i18n.js': 'i18n.js', '/uz.js': 'uz.js', '/tour.js': 'tour.js',
           '/manrope-cyrillic.woff2': 'manrope-cyrillic.woff2', '/manrope-latin.woff2': 'manrope-latin.woff2'}
 CONTENT_TYPES = {'html': 'text/html; charset=utf-8', 'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8',
                  'jpg': 'image/jpeg', 'webp': 'image/webp', 'png': 'image/png', 'woff2': 'font/woff2'}
