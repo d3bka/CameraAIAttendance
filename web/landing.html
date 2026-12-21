@@ -1,233 +1,169 @@
 <!doctype html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>CameraAI — посещаемость по камерам, без переклички</title>
-  <meta name="description" content="Обычные IP-камеры и искусственный интеллект сами отмечают учеников и сотрудников. Родители и директор узнают о приходе и опозданиях в Telegram. 14 дней бесплатно.">
-  <meta name="theme-color" content="#05070f">
-  <meta property="og:title" content="CameraAI — посещаемость, которая отмечает себя сама">
-  <meta property="og:description" content="Камеры отмечают учеников и сотрудников, Telegram сообщает родителям и директору. Для школ, колледжей и компаний.">
-  <meta property="og:image" content="/img/bot-avatar.jpg">
-  <link rel="icon" href="/img/bot-avatar.jpg">
-  <link rel="stylesheet" href="/landing.css">
-  <script src="/landing.js" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CameraAI: посещаемость по камерам, без переклички</title>
+<meta name="description" content="Обычные IP-камеры и искусственный интеллект сами отмечают учеников и сотрудников. Родители и директор узнают о приходе и опозданиях в Telegram. 14 дней бесплатно.">
+<meta name="theme-color" content="#14151b">
+<meta property="og:title" content="CameraAI: посещаемость, которая отмечает себя сама">
+<meta property="og:description" content="Камеры отмечают учеников и сотрудников, Telegram сообщает родителям и директору. Для школ, колледжей и компаний.">
+<meta property="og:image" content="/img/bot-avatar.jpg">
+<link rel="icon" href="/img/bot-avatar.jpg">
+<link rel="preload" href="/manrope-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/landing.css">
+<script src="/landing.js" defer></script>
 </head>
 <body>
-<div class="aurora" aria-hidden="true"><i class="a1"></i><i class="a2"></i><i class="a3"></i></div>
-<div class="grain" aria-hidden="true"></div>
-
-<header class="nav" id="top">
-  <a class="brand" href="#top" aria-label="CameraAI">
-    <svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="mk" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#60a5fa"/><stop offset=".5" stop-color="#22d3ee"/><stop offset="1" stop-color="#a78bfa"/></linearGradient></defs><circle cx="32" cy="32" r="24" fill="none" stroke="url(#mk)" stroke-width="7"/><path d="M22 33 L29 40 L42 25" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="51" cy="13" r="5" fill="#34d399"/></svg>
-    <span>Camera<b>AI</b></span>
-  </a>
-  <nav class="links">
-    <a href="#features">Возможности</a>
-    <a href="#how">Как работает</a>
-    <a href="#telegram">Telegram</a>
-    <a href="#who">Для кого</a>
-    <a href="#faq">Вопросы</a>
-  </nav>
-  <div class="nav-cta">
-    <a class="btn ghost" id="login-link" href="/app">Войти</a>
-    <a class="btn glow" href="#apply">Подключить</a>
-  </div>
-</header>
+<header class="top" id="top"><div class="w">
+  <a class="brand" href="#top" aria-label="CameraAI, в начало"><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="24" fill="none" stroke="currentColor" stroke-width="7"/><path d="M22 33l7 7 13-15" fill="none" stroke="#3ddc97" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg>CameraAI</a>
+  <a class="in" id="login-link" href="/app">Войти</a>
+</div></header>
 
 <main>
-  <!-- HERO -->
-  <section class="hero">
-    <div class="hero-copy">
-      <a class="pill reveal" href="#how"><span class="dot"></span>AI отмечает сам — без переклички <span class="arr">→</span></a>
-      <h1 class="reveal d1">Посещаемость, которая<br><span class="grad">отмечает себя сама</span></h1>
-      <p class="lead reveal d2">Ваши обычные IP-камеры и искусственный интеллект отмечают учеников на каждом уроке и сотрудников на входе. Родители и директор узнают о приходе и опозданиях в Telegram — через минуту, а не через неделю.</p>
-      <div class="hero-actions reveal d3">
-        <a class="btn glow xl" href="#apply">Попробовать 14 дней бесплатно</a>
-        <a class="btn glass xl" href="#features">Как это выглядит</a>
-      </div>
-      <ul class="trust reveal d4">
-        <li>✓ Работает на ваших камерах и видеорегистраторах</li>
-        <li>✓ Родителям ничего не нужно устанавливать</li>
-        <li>✓ Русский и o‘zbekcha</li>
-      </ul>
-    </div>
+<section class="hero"><div class="w">
+  <div>
+    <h1>Кто сегодня пришёл?</h1>
+    <p class="owe"><b>Без переклички</b>журнал заполняют ваши камеры, родители узнают в Telegram</p>
+    <a class="b" href="#apply">Попробовать 14 дней бесплатно</a>
+    <p class="sub">На ваших камерах · Родителям ничего не нужно ставить</p>
+  </div>
+  <div class="roll" aria-hidden="true"><div>
+    <p><span class="av c1">МЗ</span>Мирзаева Зарина<b class="ok">08:04</b></p>
+    <p><span class="av c2">ИФ</span>Исмоилов Фаррух<b class="ok">07:59</b></p>
+    <p><span class="av c3">ХЖ</span>Холматов Жасур<b class="late">09:18</b></p>
+    <p><span class="av c4">ТА</span>Турсунов Акмаль<b class="ok">08:04</b></p>
+    <p><span class="av c5">МД</span>Мирзаева Дилноза<b class="ok">07:58</b></p>
+    <p><span class="av c1">АС</span>Алиева Севара<b class="late">08:14</b></p>
+    <p><span class="av c2">АН</span>Абдуллаева Нодира<b class="ok">07:40</b></p>
+    <p><span class="av c3">КА</span>Каримов Азиз<b class="late">09:00</b></p>
+    <p><span class="av c4">ИР</span>Исмоилов Рустам<b class="late">08:23</b></p>
+    <p><span class="av c5">ЮМ</span>Юсупова Малика<b class="ok">07:52</b></p>
+    <p><span class="av c1">МЗ</span>Мирзаева Зарина<b class="ok">08:04</b></p>
+    <p><span class="av c2">ИФ</span>Исмоилов Фаррух<b class="ok">07:59</b></p>
+    <p><span class="av c3">ХЖ</span>Холматов Жасур<b class="late">09:18</b></p>
+    <p><span class="av c4">ТА</span>Турсунов Акмаль<b class="ok">08:04</b></p>
+    <p><span class="av c5">МД</span>Мирзаева Дилноза<b class="ok">07:58</b></p>
+    <p><span class="av c1">АС</span>Алиева Севара<b class="late">08:14</b></p>
+    <p><span class="av c2">АН</span>Абдуллаева Нодира<b class="ok">07:40</b></p>
+    <p><span class="av c3">КА</span>Каримов Азиз<b class="late">09:00</b></p>
+    <p><span class="av c4">ИР</span>Исмоилов Рустам<b class="late">08:23</b></p>
+    <p><span class="av c5">ЮМ</span>Юсупова Малика<b class="ok">07:52</b></p>
+  </div></div>
+</div></section>
 
-    <div class="hero-visual reveal d2" id="tilt">
-      <div class="browser">
-        <div class="bar"><i></i><i></i><i></i><span>Журнал посещаемости · 5-А</span></div>
-        <img src="/img/shot-attendance.webp" width="1600" height="1000" alt="Журнал посещаемости, заполненный камерами: присутствует, опоздал, отсутствует по каждому уроку">
-      </div>
-      <div class="float f1"><span class="ic y">⏰</span><div><b>Холматов Жасур опоздал</b><small>Русский язык · отмечен в 09:18</small></div></div>
-      <div class="float f2"><span class="ic g">✓</span><div><b>Пришла в школу в 07:56</b><small>уведомление родителю в Telegram</small></div></div>
-      <div class="float f3"><span class="rec"></span><div><b>Камера каб. 201</b><small>онлайн · урок идёт</small></div></div>
-    </div>
-  </section>
+<section class="year"><div class="stick"><div class="w">
+  <div>
+    <p class="clock"><b id="hours">85</b> часов</p>
+    <h2>Столько в год уходит на перекличку</h2>
+    <p>Пять минут на каждом уроке. А родители всё равно узнают о прогуле на собрании.</p>
+  </div>
+  <div class="paper" aria-hidden="true">
+    <p class="ph">Журнал · 5-А<span>Литература</span></p>
+    <div class="ticks" id="ticks"></div>
+  </div>
+</div></div></section>
 
-  <!-- MARQUEE -->
-  <div class="marquee" aria-hidden="true">
-    <div class="track" id="track">
-      <span>Журнал заполняется сам</span><span>Опоздания — в Telegram</span><span>Учителя и сотрудники на КПП</span>
-      <span>Онлайн-просмотр камер</span><span>Импорт из Excel и Word</span><span>Сводка дня для директора</span>
-      <span>Сообщение опоздавшим одной кнопкой</span><span>Ручная отметка всегда главнее</span>
+<section class="flip"><div class="stick"><div class="w">
+  <svg class="big" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="24" fill="none" stroke="#fff" stroke-width="7"/><path class="chk" d="M22 33l7 7 13-15" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  <h2>Теперь журнал заполняют камеры</h2>
+  <p>Ваши IP-камеры и искусственный интеллект отмечают учеников на уроке и сотрудников на входе</p>
+</div></div></section>
+
+<section class="lite sec" id="features"><div class="w two">
+  <div>
+    <h2>Отметка на каждом уроке</h2>
+    <p class="lead">Присутствует, опоздал, отсутствует. Сомнительные случаи уходят учителю на проверку, а его ручная отметка всегда главнее.</p>
+    <dl class="facts"><div><dt>Урок</dt><dd>Русский язык, 08:55</dd></div><div><dt>Холматов Жасур</dt><dd class="late">Опоздал, 09:18</dd></div></dl>
+  </div>
+  <figure class="shot"><img src="/img/shot-attendance.webp" width="1600" height="1000" loading="lazy" alt="Журнал посещаемости, заполненный камерами: присутствует, опоздал, отсутствует по каждому уроку"></figure>
+</div></section>
+
+<section class="lite sec" id="telegram"><div class="w two rev">
+  <div class="phone" id="phone">
+    <header><img src="/img/bot-avatar.jpg" width="44" height="44" alt=""><div><b>CameraAI · Посещаемость</b><small>бот</small></div></header>
+    <div class="msgs" id="chat">
+      <p><span class="dot g"></span>Мирзаева Зарина пришла в школу в 08:04.<small>08:04</small></p>
+      <p><span class="dot y"></span>Холматов Жасур опоздал: Русский язык, отмечен в 09:18.<small>09:18</small></p>
+      <p><span class="dot o"></span>Каримов Азиз был в школе, но отсутствует на уроке «Литература».<small>08:47</small></p>
+      <p><span class="dot y"></span>Алиева Севара, камера КПП увидела вас в 08:14. Начало рабочего дня 08:00.<small>08:15</small></p>
     </div>
   </div>
+  <div>
+    <h2>Каждый узнаёт только своё</h2>
+    <ul class="who-gets">
+      <li><b>Родитель</b>пришёл, опоздал, не был на уроке. Только о своём ребёнке</li>
+      <li><b>Сотрудник</b>отметка об опоздании и сообщения от руководства</li>
+      <li><b>Директор</b>опоздавшие, камеры без связи и сводка дня каждый вечер</li>
+    </ul>
+    <p class="note">Родителям ничего не нужно ставить. Хватит Telegram, который у них уже есть.</p>
+  </div>
+</div></section>
 
-  <!-- NUMBERS -->
-  <section class="numbers">
-    <div class="num reveal"><b>0</b><span>перекличек на уроке —<br>журнал заполняют камеры</span></div>
-    <div class="num reveal d1"><b data-count="14">14</b><span>дней бесплатно<br>на ваших камерах</span></div>
-    <div class="num reveal d2"><b>24/7</b><span>камеры под контролем:<br>отвалилась — вы узнаете</span></div>
-    <div class="num reveal d3"><b>RU·UZ</b><span>бот и сообщения<br>на двух языках</span></div>
-  </section>
+<section class="lite sec" id="staff"><div class="w two">
+  <div>
+    <h2>Учителя и сотрудники на входе</h2>
+    <p class="lead">Время прихода и ухода по камере на КПП. Табель за день и за месяц уже посчитан, выгрузка в Excel. Опоздавшим можно написать одной кнопкой.</p>
+  </div>
+  <div class="gate" id="gate" aria-hidden="true">
+    <p class="gh">КПП · 21 декабря<span>начало 08:00</span></p>
+    <p><span class="av c2">АН</span>Абдуллаева Н.<b class="ok">07:40</b></p>
+    <p><span class="av c5">ЮМ</span>Юсупова М.<b class="ok">07:52</b></p>
+    <p><span class="av c1">АС</span>Алиева С.<b class="late">08:14</b></p>
+    <p><span class="av c4">ИР</span>Исмоилов Р.<b class="late">08:23</b></p>
+  </div>
+</div></section>
 
-  <!-- PAIN -->
-  <section class="block pain">
-    <p class="eyebrow reveal">Знакомо?</p>
-    <h2 class="reveal d1">Учёт посещаемости съедает время,<br>а пользы от него <span class="grad">почти нет</span></h2>
-    <div class="cards3">
-      <article class="card reveal"><span class="emo">⏳</span><h3>Перекличка крадёт урок</h3><p>Несколько минут на каждом уроке — это десятки часов в год, которые учитель мог потратить на объяснение.</p></article>
-      <article class="card reveal d1"><span class="emo">📵</span><h3>Родители узнают последними</h3><p>Ребёнок ушёл с третьего урока, а дома об этом узнают на родительском собрании.</p></article>
-      <article class="card reveal d2"><span class="emo">🕘</span><h3>Опоздания никто не считает</h3><p>Кто из сотрудников пришёл в 08:25, а кто в 07:50 — видно только по камерам, которые никто не смотрит.</p></article>
-    </div>
-  </section>
+<section class="lite sec" id="how"><div class="w">
+  <h2>Старт за один вечер</h2>
+  <ol class="steps">
+    <li><b>Заявка</b>Свяжемся, посмотрим ваши камеры и откроем кабинет. Директор сам задаёт логин и пароль.</li>
+    <li><b>Камеры</b>Подключаем ваши IP-камеры или видеорегистратор. Компьютер с AI ставится в здании.</li>
+    <li><b>Списки</b>Ученики, классы, расписание и сотрудники с фото загружаются из Excel и Word.</li>
+    <li><b>Telegram</b>Родители и сотрудники подключаются к боту по ссылке, и уведомления идут сами.</li>
+  </ol>
+</div></section>
 
-  <!-- FEATURES / BENTO -->
-  <section class="block" id="features">
-    <p class="eyebrow reveal">Что вы получаете</p>
-    <h2 class="reveal d1">Один кабинет вместо<br><span class="grad">журналов, табелей и звонков</span></h2>
-    <div class="bento">
-      <article class="tile wide reveal spot">
-        <div class="tile-text"><span class="tag">Журнал</span><h3>Заполняется сам — по камере в кабинете</h3><p>Каждый урок: присутствует, опоздал, отсутствует. Сомнительные распознавания уходят учителю на проверку, а его ручная отметка всегда главнее.</p></div>
-        <div class="shot"><img src="/img/shot-attendance.webp" width="1600" height="1000" loading="lazy" alt="Журнал посещаемости"></div>
-      </article>
-      <article class="tile reveal d1 spot">
-        <span class="tag">Онлайн</span><h3>Камеры — прямо в браузере</h3><p>Директор открывает «Онлайн» и видит кабинеты и вход. Без записи — только живая картинка.</p>
-        <div class="cams" aria-hidden="true"><i><b>LIVE</b>Вход</i><i><b>LIVE</b>каб. 201</i><i><b>LIVE</b>каб. 305</i><i><b>LIVE</b>Двор</i></div>
-      </article>
-      <article class="tile reveal spot">
-        <span class="tag">КПП</span><h3>Учителя и сотрудники</h3><p>Время прихода и ухода по камере на входе. Опоздавшим — сообщение в Telegram одной кнопкой: «Зайдите в кабинет директора».</p>
-        <div class="mini-list" aria-hidden="true"><div><span>Абдуллаева Н.</span><em class="ok">07:40</em></div><div><span>Алиева С.</span><em class="late">08:14</em></div><div><span>Исмоилов Р.</span><em class="late">08:23</em></div></div>
-      </article>
-      <article class="tile wide reveal d1 spot rev">
-        <div class="tile-text"><span class="tag">Табель</span><h3>Кто пришёл вовремя, кто опоздал — уже посчитано</h3><p>Табель прихода за день и за период, выгрузка в Excel. Список сотрудников с фото и телефонами загружается из Excel или Word за минуту.</p></div>
-        <div class="shot"><img src="/img/shot-staff.webp" width="1600" height="1000" loading="lazy" alt="Табель прихода сотрудников"></div>
-      </article>
-      <article class="tile reveal spot">
-        <span class="tag">AI-сводка</span><h3>Сводка дня для директора</h3><p>Посещаемость, классы ниже нормы, опоздавшие, камеры с перебоями — коротким текстом каждый вечер в Telegram.</p>
-      </article>
-      <article class="tile reveal d1 spot">
-        <span class="tag">Импорт</span><h3>Старт за вечер</h3><p>Ученики и классы — из Excel, фото — архивом. Камеры видеорегистратора подтягиваются списком, остаётся выбрать нужные.</p>
-      </article>
-      <article class="tile reveal d2 spot">
-        <span class="tag">Контроль</span><h3>Камера отвалилась — вы узнаете</h3><p>Если камера перестала отвечать во время урока, администрация сразу получает сообщение и отмечает вручную.</p>
-      </article>
-    </div>
-  </section>
+<section class="dark sec" id="privacy"><div class="w two">
+  <h2>Видео не покидает здание</h2>
+  <ul class="safe">
+    <li><b>Распознавание у вас</b>Компьютер с AI стоит в здании. На сервер уходят только отметки «кто и когда».</li>
+    <li><b>Без пересылки паролей</b>Директор и учителя входят по одноразовым ссылкам и сами задают пароль.</li>
+    <li><b>Мы не видим ваши данные</b>Без режима поддержки их не открывает даже администратор платформы, и каждый такой вход записывается.</li>
+    <li><b>Последнее слово за человеком</b>AI подсказывает, учитель решает.</li>
+  </ul>
+</div></section>
 
-  <!-- HOW -->
-  <section class="block" id="how">
-    <p class="eyebrow reveal">Как это работает</p>
-    <h2 class="reveal d1">От заявки до первых уведомлений —<br><span class="grad">четыре шага</span></h2>
-    <ol class="steps">
-      <li class="reveal"><span class="n">01</span><h3>Оставляете заявку</h3><p>Мы связываемся, смотрим ваши камеры и открываем кабинет. Директор получает личную ссылку и сам задаёт логин и пароль.</p></li>
-      <li class="reveal d1"><span class="n">02</span><h3>Подключаем камеры</h3><p>Ваши IP-камеры или видеорегистратор. Компьютер с AI ставится в здании — видео никуда не уезжает.</p></li>
-      <li class="reveal d2"><span class="n">03</span><h3>Загружаете списки</h3><p>Ученики, классы, расписание, сотрудники с фото — импортом из Excel и Word, без ручного ввода.</p></li>
-      <li class="reveal d3"><span class="n">04</span><h3>Telegram работает</h3><p>Родители и сотрудники подключаются к боту по ссылке. Уведомления о приходе и опозданиях идут сами.</p></li>
-    </ol>
-  </section>
+<section class="price sec" id="faq"><div class="w">
+  <h2>Для всех, кому важно, кто пришёл</h2>
+  <div class="who"><a href="#apply"><b>Школы</b>Посещаемость по урокам, уведомления родителям, табель учителей</a><a href="#apply"><b>Лицеи и колледжи</b>Пары, группы, опоздания студентов и преподавателей</a><a href="#apply"><b>Компании и офисы</b>Приход и уход без карточек и бумажных табелей</a><a href="#apply"><b>Учебные центры</b>Группы, занятия и сообщения родителям</a></div>
+  <div class="faq">
+    <details><summary>Нужно покупать новые камеры?<svg width="26" height="26" viewBox="0 0 26 26" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M13 4v18M4 13h18"/></svg></summary><p>Чаще всего нет. Подходят IP-камеры с RTSP и видеорегистраторы, которые у вас уже стоят. Важно, чтобы камера видела лица, и на бесплатном тесте мы это проверим.</p></details>
+    <details><summary>Что если камера не узнала ученика?<svg width="26" height="26" viewBox="0 0 26 26" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M13 4v18M4 13h18"/></svg></summary><p>Сомнительные распознавания не ставятся автоматически, а уходят учителю на проверку. Учитель может исправить любую отметку, и его решение главнее.</p></details>
+    <details><summary>Где хранится видео?<svg width="26" height="26" viewBox="0 0 26 26" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M13 4v18M4 13h18"/></svg></summary><p>Видео не записывается и не отправляется на сервер. Компьютер с AI в здании обрабатывает картинку на месте и передаёт только отметки посещаемости.</p></details>
+    <details><summary>Как подключаются родители?<svg width="26" height="26" viewBox="0 0 26 26" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M13 4v18M4 13h18"/></svg></summary><p>Школа выдаёт каждому родителю личную ссылку на Telegram-бота. Нажал «Старт», и уведомления о ребёнке приходят сами.</p></details>
+    <details><summary>Сколько это стоит?<svg width="26" height="26" viewBox="0 0 26 26" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M13 4v18M4 13h18"/></svg></summary><p>Зависит от числа камер и людей. Оставьте заявку, и мы посчитаем под вас. Первые 14 дней бесплатно, на ваших камерах.</p></details>
+  </div>
+</div></section>
 
-  <!-- TELEGRAM -->
-  <section class="block tg" id="telegram">
-    <div class="tg-copy">
-      <p class="eyebrow reveal">Telegram-бот</p>
-      <h2 class="reveal d1">Каждый получает<br><span class="grad">только своё</span></h2>
-      <ul class="who-gets">
-        <li class="reveal"><b>👨‍👩‍👧 Родитель</b>пришёл в школу, опоздал, не был на уроке — только о своём ребёнке</li>
-        <li class="reveal d1"><b>👔 Сотрудник</b>отметка об опоздании и сообщения от руководства</li>
-        <li class="reveal d2"><b>🏫 Директор</b>опоздавшие, камеры без связи, сводка дня</li>
-      </ul>
-      <p class="note reveal d3">Родителям не нужно ничего устанавливать — только Telegram, который у них уже есть.</p>
-    </div>
-    <div class="phone reveal d1" id="phone">
-      <div class="notch"></div>
-      <div class="chat-head"><img src="/img/bot-avatar.jpg" width="40" height="40" alt=""><div><b>CameraAI · Посещаемость</b><small>бот</small></div></div>
-      <div class="chat" id="chat">
-        <div class="msg">🟢 Мирзаева Зарина пришла в школу в 08:04 (Литература).<small>08:04</small></div>
-        <div class="msg">🟡 Холматов Жасур опоздал: Русский язык, отмечен в 09:18.<small>09:18</small></div>
-        <div class="msg">🟠 Каримов Азиз был в школе, но отсутствует на уроке «Литература» (08:00–08:45).<small>08:47</small></div>
-        <div class="msg">⏰ Алиева Севара, вы отмечены опоздавшей: камера КПП увидела вас в 08:14 (начало рабочего дня 08:00).<small>08:15</small></div>
-        <div class="msg">📩 Сообщение от администрации «Школа №21»:<br><br>Зайдите, пожалуйста, в кабинет директора.<small>08:31</small></div>
-      </div>
-    </div>
-  </section>
-
-  <!-- PRIVACY -->
-  <section class="block">
-    <p class="eyebrow reveal">Безопасность</p>
-    <h2 class="reveal d1">Данные детей —<br><span class="grad">под замком</span></h2>
-    <div class="cards4">
-      <article class="card reveal"><span class="emo">🏫</span><h3>Видео остаётся в здании</h3><p>Распознавание идёт на компьютере у вас. На сервер уходят только отметки «кто и когда».</p></article>
-      <article class="card reveal d1"><span class="emo">🔐</span><h3>Без пересылки паролей</h3><p>Директор и учителя входят по одноразовым ссылкам и сами задают пароль.</p></article>
-      <article class="card reveal d2"><span class="emo">🙈</span><h3>Мы не видим ваши данные</h3><p>Даже администратор платформы не открывает данные клиента без режима поддержки, и каждый такой вход записывается.</p></article>
-      <article class="card reveal d3"><span class="emo">✍️</span><h3>Последнее слово за человеком</h3><p>AI подсказывает, учитель решает: ручная отметка всегда важнее автоматической.</p></article>
-    </div>
-  </section>
-
-  <!-- WHO -->
-  <section class="block" id="who">
-    <p class="eyebrow reveal">Для кого</p>
-    <h2 class="reveal d1">Везде, где важно, <span class="grad">кто пришёл</span></h2>
-    <div class="who">
-      <a class="who-card reveal spot" href="#apply"><span class="big">🏫</span><b>Школы</b><small>посещаемость по урокам, уведомления родителям, табель учителей</small></a>
-      <a class="who-card reveal d1 spot" href="#apply"><span class="big">🎓</span><b>Лицеи и колледжи</b><small>пары, группы, контроль опозданий студентов и преподавателей</small></a>
-      <a class="who-card reveal d2 spot" href="#apply"><span class="big">🏢</span><b>Компании и офисы</b><small>приход и уход сотрудников без карточек и бумажных табелей</small></a>
-      <a class="who-card reveal d3 spot" href="#apply"><span class="big">📚</span><b>Учебные центры</b><small>группы, занятия и сообщения родителям</small></a>
-    </div>
-  </section>
-
-  <!-- FAQ -->
-  <section class="block faq" id="faq">
-    <p class="eyebrow reveal">Вопросы</p>
-    <h2 class="reveal d1">Частые вопросы</h2>
-    <div class="qa">
-      <details class="reveal"><summary>Нужно покупать новые камеры?</summary><p>Чаще всего нет. Подходят IP-камеры с RTSP и видеорегистраторы, которые уже стоят у вас. Важно, чтобы камера видела лица — на бесплатном тесте мы это проверим.</p></details>
-      <details class="reveal"><summary>Что если камера не узнала ученика?</summary><p>Сомнительные распознавания не ставятся автоматически — они уходят учителю на проверку. Учитель может исправить любую отметку, и его решение всегда главнее.</p></details>
-      <details class="reveal"><summary>Где хранится видео?</summary><p>Видео не записывается и не отправляется на сервер. Компьютер с AI в здании обрабатывает картинку на месте и передаёт только отметки посещаемости.</p></details>
-      <details class="reveal"><summary>Как подключаются родители?</summary><p>Школа выдаёт каждому родителю личную ссылку на Telegram-бота. Нажал «Старт» — и уведомления о ребёнке приходят автоматически.</p></details>
-      <details class="reveal"><summary>Подходит не только школам?</summary><p>Да. Для компаний, колледжей и учебных центров есть учёт прихода сотрудников по камере на входе, табель и сообщения опоздавшим.</p></details>
-      <details class="reveal"><summary>Сколько это стоит?</summary><p>Зависит от числа камер и людей. Оставьте заявку — посчитаем под вас. Первые 14 дней бесплатно, на ваших камерах.</p></details>
-    </div>
-  </section>
-
-  <!-- APPLY -->
-  <section class="block apply" id="apply">
-    <div class="apply-card reveal">
-      <div class="apply-copy">
-        <p class="eyebrow">14 дней бесплатно</p>
-        <h2>Покажем на <span class="grad">ваших камерах</span></h2>
-        <p>Оставьте контакты — свяжемся, посмотрим камеры и откроем кабинет. Директор получит личную ссылку для входа.</p>
-        <ul class="trust col"><li>✓ Без предоплаты</li><li>✓ На вашем оборудовании</li><li>✓ Без установки у родителей</li></ul>
-      </div>
-      <form id="apply-form" class="apply-form" novalidate>
-        <label><span>Школа или организация *</span><input name="school_name" required maxlength="120" placeholder="Школа №45"></label>
-        <label><span>Город / район</span><input name="city" maxlength="80" placeholder="Ташкент"></label>
-        <label><span>Ваше имя *</span><input name="contact_name" required maxlength="120" placeholder="ФИО и должность"></label>
-        <label><span>Телефон *</span><input name="phone" type="tel" required maxlength="20" placeholder="+998 90 123 45 67"></label>
-        <label><span>Учеников или сотрудников</span><input name="students_estimate" type="number" min="1" max="20000" placeholder="например, 600"></label>
-        <label><span>Комментарий</span><input name="message" maxlength="1000" placeholder="Сколько камер, есть ли регистратор"></label>
-        <input class="hp" name="website" tabindex="-1" autocomplete="off" aria-hidden="true">
-        <button class="btn glow xl full" type="submit">Отправить заявку</button>
-        <p class="form-msg full" id="form-msg" role="status"></p>
-      </form>
-    </div>
-  </section>
+<section class="end sec" id="apply"><div class="w two">
+  <div>
+    <h2>Покажем на ваших камерах</h2>
+    <p class="lead">14 дней бесплатно, без предоплаты. Свяжемся, посмотрим камеры и откроем кабинет.</p>
+  </div>
+  <form id="apply-form" novalidate>
+    <label>Школа или организация<input name="school_name" required maxlength="120" autocomplete="organization" placeholder="Школа №45"></label>
+    <label>Ваше имя<input name="contact_name" required maxlength="120" autocomplete="name" placeholder="Имя и должность"></label>
+    <label>Телефон<input name="phone" type="tel" required maxlength="20" autocomplete="tel" placeholder="+998 90 123 45 67"></label>
+    <div class="row"><label>Город<input name="city" maxlength="80" placeholder="Ташкент"></label><label>Учеников или сотрудников<input name="students_estimate" type="number" min="1" max="20000" inputmode="numeric" placeholder="600"></label></div>
+    <label>Комментарий<input name="message" maxlength="1000" placeholder="Сколько камер, есть ли регистратор"></label>
+    <label class="trap" aria-hidden="true">Website<input name="website" tabindex="-1" autocomplete="off"></label>
+    <p class="er" id="form-msg" role="alert"></p>
+    <button class="b" type="submit">Отправить заявку</button>
+  </form>
+</div></section>
 </main>
 
-<footer class="foot">
-  <a class="brand" href="#top"><img src="/img/bot-avatar.jpg" width="28" height="28" alt=""><span>Camera<b>AI</b></span></a>
-  <span>Посещаемость по камерам для школ и компаний</span>
-  <a href="/app" id="foot-login">Вход в кабинет →</a>
-</footer>
+<footer><div class="w"><span>CameraAI · посещаемость по камерам для школ и компаний</span><a href="/app" id="foot-login">Вход в кабинет</a></div></footer>
 </body>
 </html>
