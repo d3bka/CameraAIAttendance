@@ -29,11 +29,12 @@
   function walk(n) {
     if (n.nodeType == 3) { const p = n.parentElement; if (!p || /^(SCRIPT|STYLE|TEXTAREA)$/.test(p.tagName) || p.closest('[data-raw]')) return; const t = T(n.data); if (t !== n.data) n.data = t; return; }
     if (n.nodeType != 1) return;
+    if (n.closest('[data-raw]')) return;
     for (const k of ATTR) if (n.hasAttribute(k)) { const v = n.getAttribute(k), t = T(v); if (t !== v) n.setAttribute(k, t); }
     for (const c of [...n.childNodes]) walk(c);
   }
   if (lang == 'uz') new MutationObserver((list) => {
-    for (const m of list) if (m.type == 'childList') m.addedNodes.forEach(walk); else if (m.type == 'attributes') { const v = m.target.getAttribute(m.attributeName), t = T(v); if (t !== v) m.target.setAttribute(m.attributeName, t); } else walk(m.target);
+    for (const m of list) if (m.type == 'childList') m.addedNodes.forEach(walk); else if (m.type == 'attributes') { if (m.target.closest('[data-raw]')) continue; const v = m.target.getAttribute(m.attributeName), t = T(v); if (t !== v) m.target.setAttribute(m.attributeName, t); } else walk(m.target);
   }).observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ATTR });
 
   const label = () => { for (const b of document.querySelectorAll('[data-theme-set]')) b.setAttribute('aria-label', root.dataset.theme == 'dark' ? 'Светлая тема' : 'Тёмная тема'); };

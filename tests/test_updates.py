@@ -101,7 +101,6 @@ class UpdateTests(unittest.TestCase):
     def test_only_admins_notified_once(self):
         self._link('superadmin', 101)
         self._link('school_admin', 102)
-        self._link('teacher', 103)
         updates.check(self.store, BASE, fake(NEW))
         items = updates.notifications(self.store)
         self.assertEqual(sorted(i[0] for i in items), [101])   # hosted service: clients never install updates

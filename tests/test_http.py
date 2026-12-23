@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -26,12 +27,11 @@ class HttpTest(unittest.TestCase):
         s.create_user({'username': 'root', 'role': 'superadmin', 'password': 'test-fixture-pass-1'})
         cls.a = s.create_school({'name': 'A'})['id']
         cls.b = s.create_school({'name': 'B'})['id']
-        s.create_user({'username': 'teach_a', 'role': 'teacher', 'school_id': cls.a, 'password': 'TeacherPass123'})
+        s.create_user({'username': 'admin_a', 'role': 'school_admin', 'school_id': cls.a, 'password': 'AdminPassA123'})
         s.create_user({'username': 'admin_b', 'role': 'school_admin', 'school_id': cls.b, 'password': 'AdminPass1234'})
-        cls.cls_a = s.create_class(cls.a, {'name': '1-A'})['id']
-        cls.st_a = s.create_student(cls.a, {'code': 'A1', 'full_name': 'Kid A', 'class_id': cls.cls_a, 'consent_confirmed': True})['id']
+        cls.st_a = s.create_staff(cls.a, {'code': 'A1', 'full_name': 'Person A', 'consent_confirmed': True})['id']
         cls.photo_a = s.add_photo(cls.a, cls.st_a, synthetic_avatar('a'))['id']
-        s.create_camera(cls.a, {'camera_key': 'a_room', 'name': 'Room', 'room': '1', 'kind': 'classroom'})
+        s.create_camera(cls.a, {'camera_key': 'a_room', 'name': 'Room', 'room': '1', 'kind': 'entry'})
         cls.token_a = s.create_token(cls.a, {'name': 'w'})['token']
         cls.server = ApiServer(('127.0.0.1', 0), s)
         cls.server.throttle.limit = 6
@@ -72,19 +72,19 @@ class HttpTest(unittest.TestCase):
 
     def test_superadmin_sees_client_data_only_in_support_mode(self):
         auth, _ = self.login('root', 'test-fixture-pass-1')
-        status, _, body = self.request(f'/api/s/{self.a}/students', headers=auth)
+        status, _, body = self.request(f'/api/s/{self.a}/staff', headers=auth)
         self.assertEqual(status, 403)
         self.assertTrue(json.loads(body)['support_required'])
         self.support(auth, self.a)
-        self.assertEqual(self.request(f'/api/s/{self.a}/students', headers=auth)[0], 200)
-        self.assertEqual(self.request(f'/api/s/{self.b}/students', headers=auth)[0], 403)   # only the opened client
+        self.assertEqual(self.request(f'/api/s/{self.a}/staff', headers=auth)[0], 200)
+        self.assertEqual(self.request(f'/api/s/{self.b}/staff', headers=auth)[0], 403)   # only the opened client
         me = json.loads(self.request('/api/me', headers=auth)[2])
         self.assertEqual((me['user']['support']['school_id'], me['user']['support']['school_name']), (self.a, 'A'))
         self.assertTrue(any(a['action'] == 'support.open' for a in self.store.list_audit(limit=20)))
         self.assertEqual(self.request('/api/support', 'DELETE', None, auth)[0], 200)
-        self.assertEqual(self.request(f'/api/s/{self.a}/students', headers=auth)[0], 403)
-        # teachers cannot open support mode
-        tauth, _ = self.login('teach_a', 'TeacherPass123')
+        self.assertEqual(self.request(f'/api/s/{self.a}/staff', headers=auth)[0], 403)
+        # a client's admin cannot open support mode
+        tauth, _ = self.login('admin_a', 'AdminPassA123')
         self.assertEqual(self.request(f'/api/support/{self.a}', 'POST', {}, tauth)[0], 403)
 
     def test_login_cookie_flags_and_logout(self):
@@ -100,7 +100,7 @@ class HttpTest(unittest.TestCase):
 
     def test_unauthenticated(self):
         self.assertEqual(self.request('/api/schools')[0], 401)
-        self.assertEqual(self.request(f'/api/s/{self.a}/students')[0], 401)
+        self.assertEqual(self.request(f'/api/s/{self.a}/staff')[0], 401)
         self.assertEqual(self.request(f'/api/s/{self.a}/photos/{self.photo_a}')[0], 401)
         status, _, body = self.request('/api/login', 'POST', {'username': 'root', 'password': 'nope-nope-nope'})
         self.assertEqual(status, 401)
@@ -113,23 +113,47 @@ class HttpTest(unittest.TestCase):
         bad = {**no_csrf, 'X-CSRF-Token': 'forged'}
         self.assertEqual(self.request('/api/schools', 'POST', {'name': 'X'}, bad)[0], 403)
 
-    def test_teacher_scope(self):
-        auth, _ = self.login('teach_a', 'TeacherPass123')
-        self.assertEqual(self.request(f'/api/s/{self.a}/students', headers=auth)[0], 200)
-        self.assertEqual(self.request(f'/api/s/{self.b}/students', headers=auth)[0], 404)
-        self.assertEqual(self.request(f'/api/s/{self.a}/students', 'POST', {'code': 'Z'}, auth)[0], 403)
-        self.assertEqual(self.request(f'/api/s/{self.a}/tokens', headers=auth)[0], 403)
-        self.assertEqual(self.request('/api/users', headers=auth)[0], 403)
+    def test_client_admin_scope(self):
+        auth, _ = self.login('admin_a', 'AdminPassA123')
+        self.assertEqual(self.request(f'/api/s/{self.a}/staff', headers=auth)[0], 200)
+        for path in ('staff', 'staff/attendance', 'setup', 'cameras', 'export/staff.csv', 'reviews'):
+            self.assertEqual(self.request(f'/api/s/{self.b}/{path}', headers=auth)[0], 404, path)
         self.assertEqual(self.request('/api/schools', 'POST', {'name': 'Z'}, auth)[0], 403)
-        status, _, body = self.request('/api/schools', headers=auth)
-        self.assertEqual([s['id'] for s in json.loads(body)['schools']], [self.a])
+        self.assertEqual([s['id'] for s in json.loads(self.request('/api/schools', headers=auth)[2])['schools']], [self.a])
+        for gone in ('students', 'classes', 'lessons', 'attendance'):  # the pupils' part no longer exists
+            self.assertEqual(self.request(f'/api/s/{self.a}/{gone}', headers=auth)[0], 404, gone)
+
+    def test_pass_photo_is_private(self):
+        tok = {'X-Ingest-Token': self.token_a}
+        jpeg = b'\xff\xd8\xff\xe0' + b'\x01' * 90000
+        when = (core.now_utc() - timedelta(minutes=30)).isoformat()
+        status, _, body = self.request('/api/ingest', 'POST', {
+            'camera_key': 'a_room', 'event_uid': 'snap1', 'event_type': 'face_match', 'verification_method': 'ai_face', 'person_code': 'A1',
+            'confidence': 0.7, 'observed_at': when, 'photo_base64': base64.b64encode(jpeg).decode()}, tok)
+        self.assertEqual(status, 200, body)
+        eid = json.loads(body)['id']
+        auth, _ = self.login('admin_a', 'AdminPassA123')
+        status, headers, data = self.request(f'/api/s/{self.a}/snaps/{eid}.jpg', headers=auth)
+        self.assertEqual((status, data, headers['content-type']), (200, jpeg, 'image/jpeg'))
+        self.assertIn('private', headers['cache-control'])
+        self.assertEqual(self.request(f'/api/s/{self.a}/snaps/{eid}.jpg')[0], 401)
+        other, _ = self.login('admin_b', 'AdminPass1234')
+        self.assertEqual(self.request(f'/api/s/{self.b}/snaps/{eid}.jpg', headers=other)[0], 404)
+        self.assertEqual(self.request(f'/api/s/{self.a}/snaps/{eid}.jpg', headers=other)[0], 404)
+
+    def test_worker_key_from_the_panel_works(self):
+        auth, _ = self.login('admin_a', 'AdminPassA123')
+        status, _, body = self.request(f'/api/s/{self.a}/worker-config', 'POST', {}, auth)
+        self.assertEqual(status, 200, body)
+        token = json.loads(body)['token']
+        self.assertEqual(self.request('/api/worker/schedule', headers={'X-Ingest-Token': token})[0], 200)
 
     def test_school_admin_cannot_touch_other_school(self):
         auth, _ = self.login('admin_b', 'AdminPass1234')
         self.assertEqual(self.request(f'/api/s/{self.a}/photos/{self.photo_a}', headers=auth)[0], 404)
         self.assertEqual(self.request(f'/api/s/{self.b}/photos/{self.photo_a}', headers=auth)[0], 404)
-        self.assertEqual(self.request(f'/api/s/{self.a}/students/{self.st_a}', 'DELETE', None, auth)[0], 404)
-        self.assertEqual(self.request(f'/api/s/{self.b}/students/{self.st_a}', 'DELETE', None, auth)[0], 404)
+        self.assertEqual(self.request(f'/api/s/{self.a}/staff/{self.st_a}', 'DELETE', None, auth)[0], 404)
+        self.assertEqual(self.request(f'/api/s/{self.b}/staff/{self.st_a}', 'DELETE', None, auth)[0], 404)
         status, _, body = self.request('/api/users', headers=auth)
         self.assertTrue(all(u['school_id'] == self.b for u in json.loads(body)['users']))
         self.assertNotIn(b'password_hash', body)
@@ -138,7 +162,7 @@ class HttpTest(unittest.TestCase):
         auth, _ = self.login('root', 'test-fixture-pass-1')
         self.support(auth, self.a)
         png = synthetic_avatar('upload')
-        status, _, body = self.request(f'/api/s/{self.a}/students/{self.st_a}/photos', 'POST',
+        status, _, body = self.request(f'/api/s/{self.a}/staff/{self.st_a}/photos', 'POST',
                                        {'data_base64': base64.b64encode(png).decode()}, auth)
         self.assertEqual(status, 200, body)
         pid = json.loads(body)['id']
@@ -148,7 +172,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(headers['x-content-type-options'], 'nosniff')
         self.assertIn('no-store', headers['cache-control'])
         html = base64.b64encode(b'<html><script>alert(1)</script>').decode()
-        status, _, _ = self.request(f'/api/s/{self.a}/students/{self.st_a}/photos', 'POST', {'data_base64': html}, auth)
+        status, _, _ = self.request(f'/api/s/{self.a}/staff/{self.st_a}/photos', 'POST', {'data_base64': html}, auth)
         self.assertEqual(status, 400)
 
     def test_device_token_endpoints(self):
@@ -158,11 +182,11 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(status, 200, body)
         status, _, body = self.request('/api/ingest', 'POST', {'camera_key': 'a_room', 'event_uid': 'h1', 'event_type': 'face_match',
                                                               'verification_method': 'ai_face', 'person_code': 'A1', 'confidence': 0.7}, tok)
-        self.assertTrue(json.loads(body)['verified'])
+        self.assertIn(json.loads(body).get('reason', 'repeat'), 'repeat')
         # a session cookie is NOT a device token and vice versa
         auth, _ = self.login('root', 'test-fixture-pass-1')
         self.assertEqual(self.request('/api/ingest', 'POST', {'camera_key': 'a_room', 'event_uid': 'h2', 'event_type': 'motion'}, auth)[0], 401)
-        self.assertEqual(self.request(f'/api/s/{self.a}/students', headers=tok)[0], 401)
+        self.assertEqual(self.request(f'/api/s/{self.a}/staff', headers=tok)[0], 401)
 
     def test_security_headers(self):
         status, headers, body = self.request('/')
@@ -188,7 +212,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(headers['content-type'], 'image/jpeg')
         self.assertIn('max-age', headers['cache-control'])
         self.assertTrue(body.startswith(b'\xff\xd8\xff'))
-        self.assertEqual(self.request('/img/shot-staff.webp')[1]['content-type'], 'image/webp')
+        self.assertEqual(self.request('/img/shot-today.webp')[1]['content-type'], 'image/webp')
         for bad in ('/img/missing.jpg', '/img/../core.py', '/img/x.py', '/img/../../data/x.jpg'):
             self.assertEqual(self.request(bad)[0], 404, bad)
 
@@ -213,9 +237,9 @@ class HttpTest(unittest.TestCase):
         self.assertNotIn('content-encoding', self.request('/app.js')[1])  # plain for clients without gzip
         auth, _ = self.login('root', 'test-fixture-pass-1')
         self.support(auth, self.a)
-        status, headers, body = self.request(f'/api/s/{self.a}/students', headers={**auth, 'Accept-Encoding': 'gzip'})
+        status, headers, body = self.request(f'/api/s/{self.a}/staff', headers={**auth, 'Accept-Encoding': 'gzip'})
         data = json.loads(gzip.decompress(body)) if headers.get('content-encoding') == 'gzip' else json.loads(body)
-        self.assertEqual(data['students'][0]['code'], 'A1')
+        self.assertEqual(data['staff'][0]['code'], 'A1')
         _, headers, _ = self.request('/api/me', headers={**auth, 'Accept-Encoding': 'gzip'})
         self.assertNotIn('content-encoding', headers)  # carries the CSRF token: never compressed
 
@@ -241,7 +265,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.request('/api/schools', 'DELETE', None, auth)[0], 405)
         self.assertEqual(self.request('/../core.py')[0], 404)
         self.support(auth, self.a)
-        self.assertEqual(self.request(f'/api/s/{self.a}/attendance?class_id=abc', headers=auth)[0], 400)
+        self.assertEqual(self.request(f'/api/s/{self.a}/staff/attendance?date=abc', headers=auth)[0], 400)
 
     def test_login_throttle(self):
         server_throttle = self.server.throttle

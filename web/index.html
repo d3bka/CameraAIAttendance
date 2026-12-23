@@ -4,61 +4,32 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
-  <link rel="icon" href="data:,">
-  <title>CameraAI · Посещаемость</title>
+  <meta name="robots" content="noindex">
+  <link rel="icon" href="/img/bot-avatar.jpg">
+  <title>CameraAI</title>
   <link rel="preload" href="/manrope-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
   <script src="/uz.js"></script>
   <script src="/i18n.js"></script>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
-  <script src="/features.js" defer></script>
-  <script src="/staff.js" defer></script>
-  <script src="/updates.js" defer></script>
-  <script src="/cameras.js" defer></script>
-  <script src="/platform.js" defer></script>
-  <script src="/live.js" defer></script>
-  <script src="/schedule.js" defer></script>
+  <script src="/setup.js" defer></script>
+  <script src="/owner.js" defer></script>
   <script src="/tour.js" defer></script>
 </head>
 <body>
-<div id="login-view" class="login-view" hidden>
-  <form id="login-form" class="login-card" autocomplete="on">
-    <div class="brand"><svg class="mark" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="9"/><path d="M8.5 14.5l3.8 3.8 7.4-8.3"/></svg><span>CameraAI</span></div>
-    <h1>Вход</h1>
-    <label>Логин<input name="username" autocomplete="username" required maxlength="40"></label>
-    <label>Пароль<input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
-    <button class="btn primary" type="submit">Войти</button>
-    <div id="login-error" class="form-error" role="alert"></div>
-  </form>
-  <div class="prefs" id="login-prefs"><div class="lng" role="group" aria-label="Til / Язык"><button type="button" data-lang="uz">O‘z</button><button type="button" data-lang="ru" data-raw>Ру</button></div>
-    <button type="button" class="icb" data-theme-set aria-label="Тёмная тема"><svg class="ic moon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16 12.500A6.500 6.500 0 0 1 7.500 4a6.500 6.500 0 1 0 8.500 8.500z"/></svg><svg class="ic sun" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 6.500a3.500 3.500 0 1 0 0 7 3.500 3.500 0 0 0 0-7zM10 2v1.500M10 16.500V18M2 10h1.500M16.500 10H18M4.300 4.300l1.100 1.100M14.600 14.600l1.100 1.100M4.300 15.700l1.100-1.100M14.600 5.400l1.100-1.100"/></svg></button></div>
-</div>
-
-<div id="app-view" class="app" hidden>
-  <aside class="sidebar">
-    <div class="brand"><svg class="mark" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="9"/><path d="M8.5 14.5l3.8 3.8 7.4-8.3"/></svg><span>CameraAI</span></div>
-    <nav id="nav" aria-label="Меню"></nav>
-    <div class="side-bottom">
-      <div class="prefs"><div class="lng" role="group" aria-label="Til / Язык"><button type="button" data-lang="uz">O‘z</button><button type="button" data-lang="ru" data-raw>Ру</button></div>
-        <button type="button" class="icb" data-theme-set aria-label="Тёмная тема"><svg class="ic moon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16 12.500A6.500 6.500 0 0 1 7.500 4a6.500 6.500 0 1 0 8.500 8.500z"/></svg><svg class="ic sun" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 6.500a3.500 3.500 0 1 0 0 7 3.500 3.500 0 0 0 0-7zM10 2v1.500M10 16.500V18M2 10h1.500M16.500 10H18M4.300 4.300l1.100 1.100M14.600 14.600l1.100 1.100M4.300 15.700l1.100-1.100M14.600 5.400l1.100-1.100"/></svg></button>
-        <button type="button" class="icb tourb" data-tour aria-label="Обучение" title="Обучение"><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 17.500a7.500 7.500 0 1 0 0-15 7.500 7.500 0 0 0 0 15zM7.800 7.800a2.300 2.300 0 1 1 3.100 2.100c-.600.300-.900.700-.900 1.300v.500M10 14v.1"/></svg></button></div>
-      <div class="who"><button id="user-chip" class="user-chip" type="button" title="Профиль"><span id="user-name"></span><small id="user-role"></small></button>
-        <button id="logout" class="icb" type="button" aria-label="Выйти" title="Выйти"><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M8 4H4v12h4M12 7l3 3-3 3M15 10H7.500"/></svg></button></div>
-      <div class="privacy">Фото и события хранятся только на вашем сервере. Кадры с камер не сохраняются.</div>
+<div id="gate" hidden></div>
+<div id="app" hidden>
+  <aside>
+    <button class="logo" type="button" id="home"><svg viewBox="0 0 64 64" width="28" height="28" aria-hidden="true"><circle cx="32" cy="32" r="24" fill="none" stroke="currentColor" stroke-width="7"/><path d="M22 33l7 7 13-15" fill="none" stroke="#17b481" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg><span>CameraAI</span></button>
+    <nav id="nav" aria-label="Разделы"></nav>
+    <div class="foot">
+      <div class="prefs" id="prefs"></div>
+      <div class="org"><b id="org-name" data-raw></b><button type="button" id="logout">Выйти</button></div>
     </div>
   </aside>
-  <main>
-    <header class="top">
-      <div class="breadcrumbs"><span id="crumb-school">—</span><span class="sep">/</span><strong id="crumb">Обзор</strong></div>
-      <div class="top-right">
-        <select id="school-switch" class="school-switch" aria-label="Школа" hidden></select>
-      </div>
-    </header>
-    <div id="content" class="content"></div>
-  </main>
+  <main><div id="banner"></div><div id="page" tabindex="-1"></div></main>
 </div>
-
-<dialog id="dialog"><div id="dialog-body"></div></dialog>
-<div id="toast" role="status" aria-live="polite"></div>
+<dialog id="dlg" aria-labelledby="dlg-h"></dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

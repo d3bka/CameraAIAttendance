@@ -210,15 +210,9 @@ def apply(store, sid, rows, actor=None, dry_run=True, consent=False):
     by_name = {}
     for s in existing:
         by_name.setdefault(s['full_name'].casefold(), s)
-    with store.connect() as db:
-        foreign_codes = {r['code'] for r in db.execute("SELECT s.code FROM students s JOIN classes c ON c.id=s.class_id "
-                                                       "WHERE s.school_id=? AND c.kind<>'staff'", (sid,))}
     result = {'dry_run': dry_run, 'created': 0, 'updated': 0, 'photos': 0, 'rows': [], 'errors': []}
     seen = set()
     for item in rows:
-        if item['code'] and item['code'] in foreign_codes:
-            result['errors'].append({'row': item['row'], 'error': f"{item['full_name']}: код {item['code']} уже занят учеником"})
-            continue
         match = by_code.get(item['code']) if item['code'] else by_name.get(item['full_name'].casefold())
         key = match['id'] if match else (item['code'] or item['full_name'].casefold())
         if key in seen:

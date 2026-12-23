@@ -33,9 +33,7 @@ envfile.load()  # .env must be applied before core reads ATTENDANCE_TZ at import
 import billing
 import imports
 import nvr
-import schedule_import
 import staff_import
-import summaries
 import telegram_bot
 import updates
 from core import Forbidden, InputError, NotFound, Store, iso, local_today, now_utc, subscription, TZ_NAME
@@ -47,12 +45,9 @@ MAX_IMPORT_BODY = 8 * 1024 * 1024
 SESSION_COOKIE = 'cat_sid'
 LOG = logging.getLogger('attendance')
 
-STATIC = {'/': 'landing.html', '/landing.css': 'landing.css', '/landing.js': 'landing.js',
-          '/app': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/features.js': 'features.js',
-          '/staff.js': 'staff.js', '/updates.js': 'updates.js', '/cameras.js': 'cameras.js', '/platform.js': 'platform.js',
-          '/live.js': 'live.js', '/schedule.js': 'schedule.js', '/style.css': 'style.css',
-          '/i18n.js': 'i18n.js', '/uz.js': 'uz.js', '/tour.js': 'tour.js',
-          '/manrope-cyrillic.woff2': 'manrope-cyrillic.woff2', '/manrope-latin.woff2': 'manrope-latin.woff2'}
+STATIC = {'/': 'landing.html', '/app': 'index.html', '/index.html': 'index.html',
+          **{'/' + name: name for name in ('landing.css', 'landing.js', 'app.css', 'app.js', 'setup.js', 'owner.js', 'tour.js',
+                                           'i18n.js', 'uz.js', 'manrope-cyrillic.woff2', 'manrope-latin.woff2')}}
 CONTENT_TYPES = {'html': 'text/html; charset=utf-8', 'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8',
                  'jpg': 'image/jpeg', 'webp': 'image/webp', 'png': 'image/png', 'woff2': 'font/woff2'}
 IMAGE_PATH = re.compile(r'/img/[a-z0-9-]{1,64}\.(jpg|webp|png)')
@@ -212,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
     def respond(self, status, data, headers=None):
         self.discard_body()
         body = json.dumps(data, ensure_ascii=False).encode('utf-8')
-        # GET lists (attendance, events, students) shrink 5-10x. Never answers that carry a secret (BREACH).
+        # GET lists (attendance, staff) shrink 5-10x. Never answers that carry a secret (BREACH).
         packed = (self.command == 'GET' and len(body) >= GZIP_MIN and self.accepts_gzip()
                   and not (isinstance(data, dict) and ('csrf' in data or 'token' in data)))
         if packed:
@@ -396,13 +391,13 @@ class Handler(BaseHTTPRequestHandler):
         # staff/admin: first path arg is the school id
         sid = args[0]
         if role == 'superadmin':
-            # the platform owner does not browse clients' pupils, photos and journals; support sessions are audited
+            # the platform owner does not browse clients' employees and photos; support sessions are audited
             if user.get('support_school_id') != sid:
                 self.respond(403, {'error': 'Данные клиента закрыты. Откройте кабинет кнопкой «Поддержка» в разделе «Клиенты».',
                                    'support_required': True})
                 return False
         elif user['school_id'] != sid:
-            self.respond(404, {'error': 'Школа не найдена'})
+            self.respond(404, {'error': 'Организация не найдена'})
             return False
         if auth == 'admin' and role not in ('superadmin', 'school_admin'):
             self.respond(403, {'error': 'Недостаточно прав'})
@@ -519,22 +514,16 @@ def users(h: Handler):
 
 @route('POST', r'/api/users', 'session')
 def create_user(h: Handler):
-    if h.user['role'] == 'teacher':
-        raise Forbidden('Недостаточно прав')
     return h.server.store.create_user(h.body, h.actor())
 
 
 @route('PUT', r'/api/users/(\d{1,9})', 'session')
 def update_user(h: Handler, uid):
-    if h.user['role'] == 'teacher':
-        raise Forbidden('Недостаточно прав')
     return h.server.store.update_user(uid, h.body, h.actor())
 
 
 @route('DELETE', r'/api/users/(\d{1,9})', 'session')
 def delete_user(h: Handler, uid):
-    if h.user['role'] == 'teacher':
-        raise Forbidden('Недостаточно прав')
     return h.server.store.delete_user(uid, h.actor())
 
 
@@ -548,58 +537,6 @@ def audit(h: Handler):
 
 
 # ============================================================== school-scoped data
-@route('GET', r'/api/s/(\d{1,9})/overview', 'staff')
-def overview(h, sid):
-    return h.server.store.overview(sid, h.query('date') or local_today())
-
-
-@route('GET', r'/api/s/(\d{1,9})/classes', 'staff')
-def classes(h, sid):
-    return {'classes': h.server.store.list_classes(sid)}
-
-
-@route('POST', r'/api/s/(\d{1,9})/classes', 'admin')
-def create_class(h, sid):
-    return h.server.store.create_class(sid, h.body, h.actor())
-
-
-@route('DELETE', r'/api/s/(\d{1,9})/classes/(\d{1,9})', 'admin')
-def delete_class(h, sid, cid):
-    return h.server.store.delete_class(sid, cid, h.actor())
-
-
-@route('GET', r'/api/s/(\d{1,9})/students', 'staff')
-def students(h, sid):
-    return {'students': h.server.store.list_students(sid, h.query_int('class_id'))}
-
-
-@route('POST', r'/api/s/(\d{1,9})/students', 'admin')
-def create_student(h, sid):
-    return h.server.store.create_student(sid, h.body, h.actor())
-
-
-@route('PUT', r'/api/s/(\d{1,9})/students/(\d{1,9})', 'admin')
-def update_student(h, sid, stid):
-    return h.server.store.update_student(sid, stid, h.body, h.actor())
-
-
-@route('DELETE', r'/api/s/(\d{1,9})/students/(\d{1,9})', 'admin')
-def delete_student(h, sid, stid):
-    return h.server.store.delete_student(sid, stid, h.actor())
-
-
-@route('POST', r'/api/s/(\d{1,9})/students/(\d{1,9})/photos', 'admin')
-def upload_photo(h, sid, stid):
-    data = h.body.get('data_base64')
-    if not isinstance(data, str):
-        raise InputError('data_base64 is required')
-    if data.startswith('data:'):
-        data = data.split(',', 1)[-1]
-    try:
-        raw = base64.b64decode(data, validate=True)
-    except (binascii.Error, ValueError):
-        raise InputError('Некорректные данные изображения') from None
-    return h.server.store.add_photo(sid, stid, raw, h.actor())
 
 
 @route('GET', r'/api/s/(\d{1,9})/photos/(\d{1,9})', 'staff')
@@ -611,6 +548,11 @@ def get_photo(h, sid, pid):
 @route('DELETE', r'/api/s/(\d{1,9})/photos/(\d{1,9})', 'admin')
 def delete_photo(h, sid, pid):
     return h.server.store.delete_photo(sid, pid, h.actor())
+
+
+@route('POST', r'/api/s/(\d{1,9})/staff/(\d{1,9})/photos', 'admin')
+def upload_photo(h, sid, pid):
+    return h.server.store.add_photo(sid, pid, _decode_upload(h), h.actor())
 
 
 @route('GET', r'/api/s/(\d{1,9})/cameras', 'staff')
@@ -693,7 +635,7 @@ def nvr_channels(h, sid, nid):
                 store.request_nvr_scan(sid, nid)
             return {'state': 'waiting', 'via': 'worker'}
         if data['error']:
-            raise InputError(data['error'] + ' (проверка с компьютера AI в школе)')
+            raise InputError(data['error'] + ' (проверка с компьютера с AI)')
         data, via = dict(data, channels=[dict(c) for c in data['channels']]), 'worker'
     else:
         try:
@@ -701,10 +643,10 @@ def nvr_channels(h, sid, nid):
         except nvr.NvrError as exc:
             msg = str(exc)
             if 'недоступен' in msg and _is_private(rec['host']):
-                msg += ('. Это адрес локальной сети школы, платформа до него не достаёт. '
-                        + ('AI-воркер школы подключён, но старой версии: обновите его (git pull) и перезапустите — '
+                msg += ('. Это адрес локальной сети клиента, платформа до него не достаёт. '
+                        + ('Компьютер с AI подключён, но старой версии: обновите его (git pull) и перезапустите — '
                            'тогда каналы будут читаться через него.' if worker == 'old' else
-                           'Запустите AI-воркер на компьютере в школе — каналы будут читаться через него.'))
+                           'Запустите программу на компьютере с AI — каналы будут читаться через него.'))
             raise InputError(msg) from None
     used = {(c['nvr_id'], c['nvr_channel']): c['name'] for c in store.list_cameras(sid) if c['nvr_id']}
     for ch in data['channels']:
@@ -718,39 +660,6 @@ def _is_private(host):
         return ipaddress.ip_address(host).is_private
     except ValueError:
         return not ('.' in host and not host.endswith(('.local', '.lan')))  # bare names resolve only inside the LAN
-
-
-@route('GET', r'/api/s/(\d{1,9})/lessons', 'staff')
-def lessons(h, sid):
-    return {'lessons': h.server.store.list_lessons(sid, h.query_int('class_id'))}
-
-
-@route('POST', r'/api/s/(\d{1,9})/lessons', 'admin')
-def create_lesson(h, sid):
-    return h.server.store.create_lesson(sid, h.body, h.actor())
-
-
-@route('DELETE', r'/api/s/(\d{1,9})/lessons/(\d{1,9})', 'admin')
-def delete_lesson(h, sid, lid):
-    return h.server.store.delete_lesson(sid, lid, h.actor())
-
-
-@route('GET', r'/api/s/(\d{1,9})/attendance', 'staff')
-def attendance(h, sid):
-    class_id = h.query_int('class_id')
-    if class_id is None:
-        raise InputError('class_id is required')
-    return h.server.store.attendance(sid, class_id, h.query('date') or local_today())
-
-
-@route('PUT', r'/api/s/(\d{1,9})/marks', 'staff')
-def set_mark(h, sid):
-    return h.server.store.set_mark(sid, h.body, h.actor())
-
-
-@route('GET', r'/api/s/(\d{1,9})/events', 'staff')
-def events(h, sid):
-    return {'events': h.server.store.list_events(sid, h.query('date') or local_today())}
 
 
 @route('GET', r'/api/s/(\d{1,9})/reviews', 'staff')
@@ -812,15 +721,11 @@ def invite_accept(h):
 
 @route('POST', r'/api/invites', 'session')
 def invite_create(h):
-    if h.user['role'] == 'teacher':
-        raise Forbidden('Недостаточно прав')
     return h.server.store.create_invite(h.body, h.actor())
 
 
 @route('POST', r'/api/users/(\d{1,9})/reset-link', 'session')
 def reset_link(h, uid):
-    if h.user['role'] == 'teacher':
-        raise Forbidden('Недостаточно прав')
     return h.server.store.create_reset_invite(uid, h.actor())
 
 
@@ -853,89 +758,6 @@ def _decode_upload(h):
         raise InputError('Некорректные данные файла') from None
 
 
-@route('GET', r'/api/import/template.csv', 'session')
-def import_template(h):
-    h.send_bytes(imports.TEMPLATE_CSV.encode('utf-8'), 'text/csv; charset=utf-8', csp="default-src 'none'")
-
-
-@route('POST', r'/api/s/(\d{1,9})/import/students', 'admin', limit=MAX_IMPORT_BODY)
-def import_students(h, sid):
-    rows, errors = imports.parse_students(str(h.body.get('filename', '')), _decode_upload(h))
-    result = h.server.store.import_students(sid, rows, h.actor(), dry_run=h.body.get('dry_run', True) is not False,
-                                            consent=h.body.get('consent_confirmed') is True)
-    result['errors'] = errors + result['errors']
-    return result
-
-
-@route('POST', r'/api/s/(\d{1,9})/import/photos', 'admin', limit=imports.MAX_ZIP_BYTES, raw=True)
-def import_photos(h, sid):
-    if h.headers.get('Content-Type', '').split(';')[0].strip().lower() not in ('application/zip', 'application/x-zip-compressed',
-                                                                               'application/octet-stream'):
-        raise InputError('Ожидается ZIP-архив')
-    return h.server.store.import_photos(sid, imports.photo_entries(h.body), h.actor())
-
-
-@route('POST', r'/api/s/(\d{1,9})/students/bulk', 'admin')
-def students_bulk(h, sid):
-    return h.server.store.bulk_students(sid, h.body, h.actor())
-
-
-@route('POST', r'/api/s/(\d{1,9})/lessons/copy-day', 'admin')
-def lessons_copy_day(h, sid):
-    return h.server.store.copy_schedule_day(sid, h.body, h.actor())
-
-
-@route('GET', r'/api/s/(\d{1,9})/bells', 'staff')
-def bells_get(h, sid):
-    return h.server.store.get_bells(sid)
-
-
-@route('PUT', r'/api/s/(\d{1,9})/bells', 'admin')
-def bells_set(h, sid):
-    return h.server.store.set_bells(sid, h.body, h.actor())
-
-
-@route('POST', r'/api/s/(\d{1,9})/lessons/generate', 'admin')
-def lessons_generate(h, sid):
-    return h.server.store.generate_schedule(sid, h.body, h.actor(), dry_run=h.body.get('dry_run', True) is not False)
-
-
-@route('POST', r'/api/s/(\d{1,9})/import/schedule', 'admin', limit=MAX_IMPORT_BODY)
-def import_schedule(h, sid):
-    lessons, errors, fmt = schedule_import.parse_schedule(str(h.body.get('filename', '')), _decode_upload(h))
-    result = h.server.store.import_schedule(sid, lessons, h.actor(), dry_run=h.body.get('dry_run', True) is not False)
-    result['errors'] = errors + result['errors']
-    result['format'] = fmt
-    return result
-
-
-@route('GET', r'/api/import/schedule-template.csv', 'session')
-def schedule_template(h):
-    h.send_bytes(schedule_import.TEMPLATE_CSV.encode('utf-8'), 'text/csv; charset=utf-8', csp="default-src 'none'")
-
-
-@route('GET', r'/api/s/(\d{1,9})/export/schedule.csv', 'staff')
-def export_schedule(h, sid):
-    header, rows = h.server.store.export_schedule(sid)
-    h.send_bytes(imports.csv_bytes(header, rows), 'text/csv; charset=utf-8', csp="default-src 'none'",
-                 headers={'Content-Disposition': 'attachment; filename="raspisanie.csv"'})
-
-
-@route('GET', r'/api/s/(\d{1,9})/export/attendance.csv', 'staff')
-def export_attendance(h, sid):
-    today = local_today()
-    header, rows = h.server.store.export_attendance(sid, h.query('from') or today, h.query('to') or today, h.query_int('class_id'))
-    data = imports.csv_bytes(header, rows)
-    h.send_response(200)
-    h.send_header('Content-Type', 'text/csv; charset=utf-8')
-    h.send_header('Content-Disposition', f'attachment; filename="attendance_{h.query("from") or today}.csv"')
-    h.send_header('Content-Length', str(len(data)))
-    h.send_header('Cache-Control', 'no-store')
-    h.common_headers()
-    h.end_headers()
-    h.wfile.write(data)
-
-
 # ============================================================== staff (teachers / employees at the gate cameras)
 @route('GET', r'/api/s/(\d{1,9})/staff', 'admin')
 def staff_list(h, sid):
@@ -959,27 +781,45 @@ def staff_delete(h, sid, pid):
 
 @route('GET', r'/api/s/(\d{1,9})/staff/attendance', 'admin')
 def staff_attendance(h, sid):
+    """The whole staff for one day: status, bars (inside / outside), photo of the last pass."""
     return h.server.store.staff_attendance(sid, h.query('date') or local_today())
 
 
-@route('PUT', r'/api/s/(\d{1,9})/staff/marks', 'admin')
-def staff_mark(h, sid):
-    return h.server.store.set_staff_mark(sid, h.body, h.actor())
+@route('GET', r'/api/s/(\d{1,9})/staff/(\d{1,9})/week', 'admin')
+def staff_week(h, sid, pid):
+    return h.server.store.staff_week(sid, pid, h.query('date') or local_today())
+
+
+@route('GET', r'/api/s/(\d{1,9})/snaps/(\d{1,12})\.jpg', 'admin')
+def staff_snap(h, sid, eid):
+    """Photo of one pass. Immutable, but private: the browser may keep it only for this session's short life."""
+    h.send_bytes(h.server.store.snap_file(sid, eid).read_bytes(), 'image/jpeg', csp="default-src 'none'", cache='private, max-age=3600')
 
 
 @route('GET', r'/api/s/(\d{1,9})/export/staff.csv', 'admin')
 def export_staff(h, sid):
     today = local_today()
-    header, rows = h.server.store.export_staff(sid, h.query('from') or today, h.query('to') or today)
-    data = imports.csv_bytes(header, rows)
-    h.send_response(200)
-    h.send_header('Content-Type', 'text/csv; charset=utf-8')
-    h.send_header('Content-Disposition', f'attachment; filename="staff_{h.query("from") or today}.csv"')
-    h.send_header('Content-Length', str(len(data)))
-    h.send_header('Cache-Control', 'no-store')
-    h.common_headers()
-    h.end_headers()
-    h.wfile.write(data)
+    first, last = h.query('from') or today, h.query('to') or today
+    header, rows = h.server.store.export_staff(sid, first, last)  # validates both dates before they reach a header
+    h.send_bytes(imports.csv_bytes(header, rows), 'text/csv; charset=utf-8', csp="default-src 'none'",
+                 headers={'Content-Disposition': f'attachment; filename="tabel_{first}_{last}.csv"'})
+
+
+@route('GET', r'/api/s/(\d{1,9})/setup', 'admin')
+def setup_state(h, sid):
+    return h.server.store.setup_state(sid)
+
+
+@route('POST', r'/api/s/(\d{1,9})/worker-config', 'admin')
+def worker_config(h, sid):
+    """The one file the organisation's AI computer needs: a new device token. Shown once, never stored in the clear."""
+    token = h.server.store.create_token(sid, {'name': f'Компьютер с AI, {local_today()}'}, h.actor())['token']
+    return {'token': token, 'filename': f'cameras-school-{sid}.json'}
+
+
+@route('PUT', r'/api/s/(\d{1,9})/staff/marks', 'admin')
+def staff_mark(h, sid):
+    return h.server.store.set_staff_mark(sid, h.body, h.actor())
 
 
 # ============================================================== telegram (one platform bot)
@@ -992,23 +832,6 @@ def _bot_username(h):
 
 def _token_loader(h):
     return getattr(h.server, 'telegram_token_loader', lambda: None)()
-
-
-@route('GET', r'/api/s/(\d{1,9})/summary', 'staff')
-def summary_get(h, sid):
-    return {'summary': h.server.store.get_summary(sid, h.query('date') or local_today()),
-            'ai_available': bool(getattr(h.server, 'deepseek_key_loader', lambda: None)())}
-
-
-@route('POST', r'/api/s/(\d{1,9})/summary', 'staff')
-def summary_generate(h, sid):
-    key = f'summary:{sid}'
-    if h.server.summary_throttle.blocked(key):
-        raise InputError('Не больше 10 сводок в час — попробуйте позже')
-    h.server.summary_throttle.fail(key)
-    day = h.body.get('date') or local_today()
-    api_key = getattr(h.server, 'deepseek_key_loader', lambda: None)()
-    return summaries.generate(h.server.store, sid, day, api_key, getattr(h.server, 'deepseek_model', summaries.DEFAULT_MODEL))
 
 
 @route('GET', r'/api/telegram', 'super')
@@ -1120,43 +943,6 @@ def telegram_group_link(h, sid):
     return {'code': code, 'username': username, 'url': f'https://t.me/{username}?startgroup={code}'}
 
 
-@route('POST', r'/api/s/(\d{1,9})/students/(\d{1,9})/parent-link', 'staff')
-def telegram_parent_link(h, sid, stid):
-    username = _bot_username(h)
-    item = h.server.store.tg_parent_codes(sid, [stid], h.actor())[0]
-    return {'url': f"https://t.me/{username}?start={item['tg_code']}", 'full_name': item['full_name']}
-
-
-@route('POST', r'/api/s/(\d{1,9})/students/(\d{1,9})/parent-unsubscribe', 'admin')
-def telegram_parent_unsubscribe(h, sid, stid):
-    return h.server.store.tg_unsubscribe_student(sid, stid, h.actor())
-
-
-@route('GET', r'/api/s/(\d{1,9})/classes/(\d{1,9})/parent-links.csv', 'staff')
-def telegram_class_links(h, sid, cid):
-    username = _bot_username(h)
-    ids = [s['id'] for s in h.server.store.list_students(sid, cid)]
-    items = h.server.store.tg_parent_codes(sid, ids, h.actor())
-    data = imports.csv_bytes(['Код', 'Ученик', 'Ссылка для родителей (личная, не пересылать в общий чат)'],
-                             [[i['code'], i['full_name'], f"https://t.me/{username}?start={i['tg_code']}"] for i in items])
-    h.send_response(200)
-    h.send_header('Content-Type', 'text/csv; charset=utf-8')
-    h.send_header('Content-Disposition', f'attachment; filename="telegram_links_class_{cid}.csv"')
-    h.send_header('Content-Length', str(len(data)))
-    h.send_header('Cache-Control', 'no-store')
-    h.common_headers()
-    h.end_headers()
-    h.wfile.write(data)
-
-
-@route('GET', r'/api/s/(\d{1,9})/telegram/subscribers', 'staff')
-def telegram_subscribers(h, sid):
-    data = h.server.store.tg_subscribers(sid)
-    data['parents'] = {str(k): v for k, v in data['parents'].items()}
-    data['bot_enabled'] = bool(h.server.store.get_setting('telegram_enabled'))
-    return data
-
-
 # ============================================================== superadmin: clients, payments, server, support
 @route('GET', r'/api/clients', 'super')
 def clients_dashboard(h):
@@ -1225,8 +1011,7 @@ def live_image(h, sid, cam):
 
 @route('POST', r'/api/s/(\d{1,9})/messages', 'admin')
 def people_message(h, sid):
-    """Telegram message from the administration to chosen people (e.g. latecomers): employees get it themselves,
-    for pupils it goes to their parents."""
+    """Telegram message from the administration to chosen employees (e.g. latecomers)."""
     text = str(h.body.get('text') or '').strip()
     if not 1 <= len(text) <= 1000:
         raise InputError('Текст сообщения: от 1 до 1000 символов')
@@ -1242,16 +1027,10 @@ def people_message(h, sid):
     school = store.get_school(sid)
     people = store.people_by_ids(sid, ids)
     chats = store.tg_person_chats(sid, [p['id'] for p in people])
-    messages, reached, missing = [], 0, []
-    for p in people:
-        targets = list(dict.fromkeys(chats.get(p['id'], [])))
-        if not targets:
-            missing.append(p['full_name'])
-            continue
-        reached += 1
-        for chat, lang in targets:
-            key = 'message' if p['is_staff'] else 'message_parent'
-            messages.append((chat, telegram_bot.t(lang, key, school=school['name'], name=p['full_name'], text=text)))
+    messages = [(chat, telegram_bot.t(lang, 'message', school=school['name'], text=text))
+                for p in people for chat, lang in dict.fromkeys(chats.get(p['id'], []))]
+    missing = [p['full_name'] for p in people if not chats.get(p['id'])]
+    reached = len(people) - len(missing)
     if messages:
         h.server.message_throttle.fail(f'msg:{sid}')
         bot.enqueue(messages)
@@ -1286,9 +1065,15 @@ def health(h):
     return {'status': 'ok'}
 
 
-@route('POST', r'/api/ingest', 'token')
+@route('POST', r'/api/ingest', 'token', limit=512 * 1024)
 def ingest(h):
-    return h.server.store.ingest(h.token_sid, h.body)
+    image = None
+    if h.body.get('photo_base64'):
+        try:
+            image = base64.b64decode(h.body['photo_base64'], validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            image = None  # the pass matters more than its picture
+    return h.server.store.ingest(h.token_sid, h.body, image)
 
 
 @route('POST', r'/api/worker/heartbeat', 'token')
@@ -1356,6 +1141,16 @@ def worker_photo_quality(h, pid):
 
 
 # ============================================================== entry point
+def _housekeeping(store):
+    """Every 6 hours: photos of passes older than the client's own limit are deleted."""
+    while True:
+        try:
+            store.purge_snaps()
+        except Exception:
+            LOG.exception('housekeeping failed')
+        time.sleep(6 * 3600)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Camera Attendance AI platform server')
     env = os.environ.get
@@ -1399,22 +1194,10 @@ def main(argv=None):
         except OSError:
             return None
 
-    key_file = db.parent / 'deepseek_key.txt'
-
-    def load_deepseek_key():
-        if os.environ.get('ATTENDANCE_DEEPSEEK_KEY'):
-            return os.environ['ATTENDANCE_DEEPSEEK_KEY'].strip()
-        try:
-            return key_file.read_text(encoding='utf-8-sig').strip() or None
-        except OSError:
-            return None
-
-    server.deepseek_key_loader = load_deepseek_key
-    server.deepseek_model = os.environ.get('ATTENDANCE_DEEPSEEK_MODEL', summaries.DEFAULT_MODEL)
     server.telegram_token_loader = load_token
-    server.bot = telegram_bot.Bot(store, load_token, summary_fn=lambda sid, day: summaries.generate(
-        store, sid, day, load_deepseek_key(), server.deepseek_model), update_fn=lambda: updates.notifications(store))
+    server.bot = telegram_bot.Bot(store, load_token, update_fn=lambda: updates.notifications(store))
     server.bot.start()  # stays idle until a superadmin enables it in the panel
+    threading.Thread(target=_housekeeping, args=(store,), daemon=True, name='housekeeping').start()
     if not args.no_update_check:
         updates.UpdateChecker(store).start()  # GitHub check every 6 h; admins are told via the panel and Telegram
     print(f'Camera Attendance AI → http://{args.host}:{args.port}', flush=True)

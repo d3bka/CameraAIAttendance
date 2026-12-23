@@ -1,20 +1,21 @@
-"""AI face-recognition worker for ordinary classroom IP cameras (RTSP / webcam / video file).
+"""AI face-recognition worker for ordinary IP cameras at the entrance (RTSP / webcam / video file).
 
-Runs unattended: ONE process watches ALL cameras of a school (one thread per camera) and
-connects to each camera only during its lessons, taken live from the platform schedule.
+Runs unattended: ONE process watches ALL cameras of an organisation (one thread per camera) and
+connects to each gate camera only around the working day, taken live from the platform.
 Pipeline per frame:
   latest RTSP frame -> YuNet face detector -> quality gates (size, blur)
-  -> SFace embedding -> cosine match against the school's enrolled photos
+  -> SFace embedding -> cosine match against the enrolled photos of its employees
   -> temporal confirmation (N hits in a time window) -> POST /api/ingest (face_match)
 Every minute each camera sends a heartbeat, so the platform knows when a camera was blind
-and reports "no data" instead of wrongly marking a class absent.
+and reports "no data" instead of wrongly marking everyone absent.
 
-Privacy: frames and face crops are never written to disk; face templates live in memory only.
+Privacy: whole frames are never stored. With each pass goes a crop of the recognised person; the platform keeps it
+for the number of days the client has chosen. Face templates live in memory only.
 
     pip install -r requirements-ai.txt
     python face_worker.py --download-models
     python face_worker.py --config data/cameras.json            # all cameras, schedule-driven
-    python face_worker.py --camera-key room201 --source 0 --show # quick test with a webcam
+    python face_worker.py --camera-key gate_in --source 0 --show # quick test with a webcam
 """
 from __future__ import annotations
 
@@ -243,7 +244,7 @@ class FaceEngine:
 
 
 class Verifier:
-    """Second, stronger face model. Runs only on faces the main model already matched to a child,
+    """Second, stronger face model. Runs only on faces the main model already matched to a person,
     so CPU cost stays low. ONNX Runtime sessions are safe to share between camera threads."""
 
     def __init__(self, path: Path):
@@ -366,16 +367,16 @@ def enrollment_quality(faces, min_face_px=60):
 
 # --------------------------------------------------------------------------- matching logic (pure numpy)
 class Gallery:
-    """Enrolled face templates of one school (several photos per child)."""
+    """Enrolled face templates of one school (several photos per person)."""
 
     def __init__(self):
         self.features = np.zeros((0, 128), dtype=np.float32)
         self.codes: list[str] = []
-        self.second: dict[str, np.ndarray] = {}   # student code -> stacked second-model templates
+        self.second: dict[str, np.ndarray] = {}   # person code -> stacked second-model templates
         self.by_sha: dict[str, tuple] = {}
 
     def rebuild(self, entries):
-        """entries: iterable of (student_code, feature or None[, second_feature or None])."""
+        """entries: iterable of (person_code, feature or None[, second_feature or None])."""
         feats, codes, second = [], [], {}
         for entry in entries:
             code, feat = entry[0], entry[1]
@@ -390,7 +391,7 @@ class Gallery:
         self.second = {code: np.vstack(v).astype(np.float32) for code, v in second.items()}
 
     def verify(self, code, feature2):
-        """Second-model score of this face against the child's own templates (None if unavailable)."""
+        """Second-model score of this face against the person's own templates (None if unavailable)."""
         templates = self.second.get(code)
         if templates is None or feature2 is None:
             return None
@@ -401,7 +402,7 @@ class Gallery:
         return len(set(self.codes))
 
     def match(self, feature, margin=0.04):
-        """Best student and score; None if ambiguous between two different children."""
+        """Best person and score; None if ambiguous between two different people."""
         if not len(self.codes):
             return None
         scores = self.features @ feature
@@ -418,9 +419,9 @@ class Gallery:
 
 
 class Confirmer:
-    """Require several consistent sightings before reporting a child (filters one-frame mistakes)."""
+    """Require several consistent sightings before reporting a person (filters one-frame mistakes)."""
 
-    def __init__(self, min_hits=3, window=20.0, cooldown=300.0):
+    def __init__(self, min_hits=3, window=20.0, cooldown=60.0):
         self.min_hits, self.window, self.cooldown = min_hits, window, cooldown
         self.hits: dict[str, collections.deque] = {}
         self.last_sent: dict[str, float] = {}
@@ -623,7 +624,7 @@ class Platform:
         self.camera_key = camera_key
         self.session = requests.Session()
         self.session.headers['X-Ingest-Token'] = token
-        self.outbox: collections.deque = collections.deque(maxlen=2000)
+        self.outbox: collections.deque = collections.deque(maxlen=2000)  # ~100 MB at worst: passes keep their photos while offline
 
     def get_json(self, path):
         r = self.session.get(self.api + path, timeout=15)
@@ -700,7 +701,7 @@ class Platform:
         except requests.RequestException as exc:
             LOG.warning('[%s] heartbeat failed: %s', self.camera_key, type(exc).__name__)
 
-    def send_match(self, code, confidence, second=None, live=None):
+    def send_match(self, code, confidence, second=None, live=None, photo=None):
         event = {'camera_key': self.camera_key, 'event_uid': 'face-' + uuid.uuid4().hex,
                  'event_type': 'face_match', 'verification_method': 'ai_face', 'person_code': code,
                  'confidence': round(float(confidence), 4), 'observed_at': datetime.now(timezone.utc).isoformat()}
@@ -708,6 +709,8 @@ class Platform:
             event['second_score'] = round(min(1.0, max(0.0, float(second))), 4)
         if live is not None:
             event['liveness'] = round(min(1.0, max(0.0, float(live))), 4)
+        if photo:
+            event['photo_base64'] = base64.b64encode(photo).decode('ascii')
         self.outbox.append(event)
         self.flush()
 
@@ -741,7 +744,7 @@ class SharedGallery:
         self.pins: CameraPins | None = None
         self.liveness: Liveness | None = None
         self.auto_learn = False
-        self.learned: dict[str, str] = {}  # student code -> date of the last camera-learned photo
+        self.learned: dict[str, str] = {}  # person code -> date of the last camera-learned photo
 
     def match(self, feature, margin):
         with self.lock:
@@ -785,12 +788,12 @@ def sync_gallery(engine: FaceEngine, platform: Platform, shared: SharedGallery, 
         shared.gallery = fresh
         shared.review_threshold = roster['face_review_threshold']
         shared.auto_learn = bool(roster.get('auto_learn')) and not getattr(shared, 'auto_learn_disabled', False)
-    LOG.info('Gallery: %d template(s) for %d student(s)', len(fresh.codes), fresh.students)
+    LOG.info('Gallery: %d template(s) for %d person(s)', len(fresh.codes), fresh.students)
     return roster
 
 
 class Schedule:
-    """Today's watch windows per camera, refreshed from the platform (lessons can change any time)."""
+    """Today's watch windows per camera, refreshed from the platform (settings can change any time)."""
 
     def __init__(self, always_on=False):
         self.always_on = always_on
@@ -810,7 +813,7 @@ class Schedule:
         now = now or datetime.now(timezone.utc)
         with self.lock:
             if not self.loaded:
-                return True  # platform unreachable at start: better to watch than to miss a lesson
+                return True  # platform unreachable at start: better to watch than to miss someone
             return any(a <= now <= b for a, b in self.windows.get(camera_key, []))
 
     def next_start(self, camera_key, now=None):
@@ -897,7 +900,7 @@ class CameraWorker(threading.Thread):
                 active = self.schedule.active(self.camera_key)  # recognition window
                 live = time.monotonic() < self.live_until          # somebody watches it in the panel
                 if (active or live) and grabber is None:
-                    LOG.info('[%s] %s -> connecting to %s', self.camera_key, 'lesson window open' if active else 'live view',
+                    LOG.info('[%s] %s -> connecting to %s', self.camera_key, 'watch window open' if active else 'live view',
                              src_label)
                     guard = (lambda: self.shared.pins.verify(self.camera_key, self.source)) if self.shared.pins else None
                     grabber = self.grabber = FrameGrabber(self.source, guard=guard)
@@ -906,7 +909,7 @@ class CameraWorker(threading.Thread):
                 elif not active and not live and grabber is not None:
                     nxt = self.schedule.next_start(self.camera_key)
                     LOG.info('[%s] window closed -> camera released%s', self.camera_key,
-                             f'; next at {nxt.astimezone().strftime("%H:%M")}' if nxt else '; no more lessons today')
+                             f'; next at {nxt.astimezone().strftime("%H:%M")}' if nxt else '; done for today')
                     grabber.stop.set()
                     grabber = self.grabber = None
                 if grabber is not None:
@@ -939,7 +942,7 @@ class CameraWorker(threading.Thread):
                         self.platform.heartbeat(frames > 0 and not self.garbled, self.heartbeat_stats(now - last_heartbeat, frames),
                                                 error=error)
                         self.warn_small_faces()
-                    else:  # outside the window (live view alone does not count as watching the lesson)
+                    else:  # outside the window (live view alone does not count as watching)
                         if grabber is not None:
                             last_frames = grabber.frames
                         self.platform.heartbeat(True, {}, idle=True)
@@ -981,7 +984,7 @@ class CameraWorker(threading.Thread):
             if self.shared.verifier is not None:
                 second = self.shared.verify(code, self.shared.verifier.embed(crop))
                 if second is not None and second < VERIFIER_REJECT:
-                    self.stats['vetoed'] += 1  # the stronger model says: not this child
+                    self.stats['vetoed'] += 1  # the stronger model says: not this person
                     continue
             live = None
             if self.shared.liveness is not None and face[2] >= LIVENESS_MIN_FACE:
@@ -991,7 +994,7 @@ class CameraWorker(threading.Thread):
             confirmed = self.confirmer.observe(code, score, time.monotonic(), second, live)
             if confirmed is not None:
                 self.stats['matches'] += 1
-                self.platform.send_match(code, *confirmed)
+                self.platform.send_match(code, *confirmed, photo=pass_photo(frame, face))
                 self.maybe_learn(code, score, second, frame, face, crop, confirmed[2])
         if args.show:
             preview = frame.copy()
@@ -1019,7 +1022,7 @@ class CameraWorker(threading.Thread):
         x0, y0 = int(max(0, x - w * m)), int(max(0, y - h * m))
         x1, y1 = int(min(frame.shape[1], x + w * (1 + m))), int(min(frame.shape[0], y + h * (1 + m)))
         ok, jpg = cv2.imencode('.jpg', frame[y0:y1, x0:x1], [cv2.IMWRITE_JPEG_QUALITY, 90])
-        self.shared.learned[code] = today  # at most one attempt per child per day, even if the upload fails
+        self.shared.learned[code] = today  # at most one attempt per person per day, even if the upload fails
         if ok and self.platform.auto_photo(code, jpg.tobytes()):
             LOG.info('[%s] learned a new reference view of %s (score %.2f)', self.camera_key, code, score)
             return True
@@ -1039,7 +1042,22 @@ class CameraWorker(threading.Thread):
     def warn_small_faces(self):
         if self.stats['faces'] > 20 and self.stats['small_faces'] > self.stats['faces'] * 0.5:
             LOG.warning('[%s] most faces are too small (<%d px): use the main 1080p stream, not the sub stream, '
-                        'or move/zoom the camera closer to the desks.', self.camera_key, self.args.min_face)
+                        'or move/zoom the camera closer to the passage.', self.camera_key, self.args.min_face)
+
+
+def pass_photo(frame, face, max_height=480):
+    """JPEG crop of the recognised person (head and upper body) kept with the pass; never the whole frame."""
+    x, y, w, h = face[:4]
+    x0, x1 = int(max(0, x - w * 1.1)), int(min(frame.shape[1], x + w * 2.1))
+    y0, y1 = int(max(0, y - h * 0.8)), int(min(frame.shape[0], y + h * 2.9))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    crop = frame[y0:y1, x0:x1]
+    scale = min(1.0, max_height / crop.shape[0])
+    if scale < 1:
+        crop = cv2.resize(crop, (max(1, int(crop.shape[1] * scale)), max_height), interpolation=cv2.INTER_AREA)
+    ok, jpg = cv2.imencode('.jpg', crop, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    return jpg.tobytes() if ok else None
 
 
 def scan_recorder(control, job):
@@ -1160,7 +1178,7 @@ def run(args):
         LOG.info('Photo check finished; see statuses in the admin panel')
         return
     if not shared.gallery.codes:
-        LOG.warning('No usable reference photos yet: upload clear frontal photos (2-5 per child)')
+        LOG.warning('No usable reference photos yet: upload clear frontal photos (2-5 per person)')
     schedule = Schedule(always_on=args.always_on)
     try:
         schedule.update(control.schedule())
@@ -1238,7 +1256,7 @@ def run(args):
     sources = target if target is not None else dict(file_cameras)
     reconcile(sources)
     LOG.info('Watching %d camera(s): %s%s', len(workers), ', '.join(workers) or '—',
-             ' (always on)' if args.always_on else ' (only during lessons)')
+             ' (always on)' if args.always_on else ' (only around the working day)')
     last_sync = last_sched = last_cams = time.monotonic()
     try:
         while not stop_event.is_set():
@@ -1281,7 +1299,7 @@ def run(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='AI face recognition worker for classroom IP cameras')
+    parser = argparse.ArgumentParser(description='AI face recognition worker for gate IP cameras')
     parser.add_argument('--config', help='JSON: {"api": "...", "cameras": {"camera_key": "rtsp://..."}} - all cameras in one process')
     parser.add_argument('--camera-key', help='single camera mode: camera_key registered in the admin panel')
     parser.add_argument('--api', default='http://127.0.0.1:8080')
@@ -1296,10 +1314,11 @@ def main(argv=None):
     parser.add_argument('--min-face', type=int, default=40, help='Ignore faces narrower than this (pixels, full frame)')
     parser.add_argument('--enroll-min-face', type=int, default=60)
     parser.add_argument('--min-sharpness', type=float, default=15.0, help='Laplacian variance; lower = accept blurrier faces')
-    parser.add_argument('--margin', type=float, default=0.04, help='Required score gap between best and 2nd-best child')
+    parser.add_argument('--margin', type=float, default=0.04, help='Required score gap between best and 2nd-best person')
     parser.add_argument('--min-hits', type=int, default=3)
     parser.add_argument('--window', type=float, default=20.0)
-    parser.add_argument('--cooldown', type=float, default=300.0)
+    parser.add_argument('--cooldown', type=float, default=60.0,
+                        help='Seconds before the same person is reported again (the platform merges repeats at one camera)')
     parser.add_argument('--sync-every', type=float, default=300.0, help='Seconds between photo/gallery refreshes')
     parser.add_argument('--schedule-every', type=float, default=120.0, help='Seconds between schedule refreshes')
     parser.add_argument('--show', action='store_true', help='Debug preview window (local use only)')

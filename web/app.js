@@ -1,650 +1,457 @@
 'use strict';
-/* Camera Attendance AI — admin panel. DOM is built with textContent only (no innerHTML) to avoid XSS. */
+/* Кабинет CameraAI: сегодня, сотрудник, сотрудники, проверка, камеры.
+   Узлы строятся только через h() и textContent, без innerHTML. Настройка в setup.js, страницы владельца в owner.js. */
 
-const state = { me: null, csrf: '', today: '', schools: [], sid: null, page: null, cache: {} };
+const S = { me: null, csrf: '', sid: null, today: '', bot: null, setup: null, day: '', filter: 'all', q: '' };
 const $ = id => document.getElementById(id);
-const WEEKDAYS = ['', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
-const WEEKDAYS_FULL = ['', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота', 'Воскресенье'];
-const ROLE_NAMES = { superadmin: 'Супер-админ', school_admin: 'Админ школы', teacher: 'Учитель' };
-const KIND_NAMES = { entry: 'Вход', exit: 'Выход', classroom: 'Класс (AI)', observe: 'Наблюдение' };
-const STATUS = {
-  present: ['Присутствует', 'good'], late: ['Опоздал', 'warn'], absent: ['Отсутствует', 'bad'],
-  excused: ['Уваж. причина', 'info'], not_seen: ['Не замечен', 'warn soft'], no_data: ['Нет данных', 'dim'],
-  needs_review: ['Проверить', 'warn'], upcoming: ['—', 'muted'], in_progress: ['Идёт урок', 'info soft'],
-};
-const PHOTO_STATUS = {
-  ok: ['Лицо OK', 'good'], unchecked: ['Не проверено', 'dim'], no_face: ['Лицо не найдено', 'bad'],
-  multiple_faces: ['Несколько лиц', 'bad'], too_small: ['Лицо мелкое', 'bad'], unreadable: ['Ошибка файла', 'bad'],
-  demo: ['Демо-аватар', 'muted'],
-};
-const EVENT_NAMES = { motion: 'Движение', device_event: 'Событие устройства', access_granted: 'Проход СКУД',
-  access_denied: 'Отказ СКУД', face_match: 'Распознавание лица' };
+const T = window.T || (s => s);
+const WD = ['', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
+const MONTHS = 'января,февраля,марта,апреля,мая,июня,июля,августа,сентября,октября,ноября,декабря'.split(',');
+const DAYNAMES = ['', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье'];
 
 /* ------------------------------------------------------------------ helpers */
 function h(tag, attrs, ...children) {
-  const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs || {})) {
-    if (value === undefined || value === null || value === false) continue;
-    if (key === 'class') node.className = value;
-    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
-    else if (key === 'text') node.textContent = value;
-    else if (value === true) node.setAttribute(key, '');
-    else node.setAttribute(key, String(value));
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') n.className = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else if (k === 'css') for (const [p, x] of Object.entries(v)) p.startsWith('--') ? n.style.setProperty(p, x) : (n.style[p] = x);
+    else if (k === 'value') n.value = v;
+    else n.setAttribute(k, v === true ? '' : String(v));
   }
-  for (const child of children.flat(Infinity)) {
-    if (child === null || child === undefined || child === false) continue;
-    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-  return node;
+  for (const c of children.flat(Infinity)) if (c !== null && c !== undefined && c !== false) n.append(c instanceof Node ? c : String(c));
+  if (attrs && 'value' in attrs && tag === 'select') n.value = attrs.value;
+  return n;
 }
-const tag = (text, kind) => h('span', { class: 'tag ' + (kind || '') }, text);
-const statusTag = s => tag(...(STATUS[s] || [s, 'dim']));
-const fmtTime = v => v ? new Intl.DateTimeFormat('ru-RU', { timeZone: 'Asia/Tashkent', hour: '2-digit', minute: '2-digit' }).format(new Date(v)) : '—';
-const fmtDateTime = v => v ? new Intl.DateTimeFormat('ru-RU', { timeZone: 'Asia/Tashkent', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(v)) : '—';
-const pct = v => v === null || v === undefined ? '—' : Math.round(v * 100) + '%';
-const isAdmin = () => state.me && (state.me.role === 'superadmin' || state.me.role === 'school_admin');
-const isSuper = () => state.me && state.me.role === 'superadmin';
-const sPath = p => `/api/s/${state.sid}${p}`;
-const photoUrl = id => sPath('/photos/' + id);
-
-function toast(message, error = false) {
-  const t = $('toast');
-  t.textContent = message;
-  t.className = error ? 'show error' : 'show';
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { t.className = ''; }, 4500);
+const ICONS = {
+  today: 'M10 17.500a7.500 7.500 0 1 0 0-15 7.500 7.500 0 0 0 0 15zM10 5.500V10l3 2', staff: 'M7 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM2 17c0-3 2-5 5-5s5 2 5 5M13 4a3 3 0 0 1 0 5M15 12c2 .5 3 2.500 3 5',
+  review: 'M10 4.500c-4 0-7 5.500-7 5.500s3 5.500 7 5.500 7-5.500 7-5.500-3-5.500-7-5.500zM10 12.500a2.500 2.500 0 1 0 0-5 2.500 2.500 0 0 0 0 5z', cameras: 'M3 6h9v8H3zM12 9l5-3v8l-5-3',
+  setup: 'M3 6h7M14 6h3M3 14h3M10 14h7M12 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM8 12a2 2 0 1 0 0 4 2 2 0 0 0 0-4z', clients: 'M4 17V4h8v13M12 8h4v9M2 17h16M7 7h2M7 10h2M7 13h2', apps: 'M3 5h14v10H3zM3 5l7 6 7-6',
+  payments: 'M2.500 5h15v10h-15zM2.500 8.500h15M6 12h3', server: 'M3 4h14v5H3zM3 11h14v5H3zM6 6.500v.1M6 13.500v.1', pc: 'M3 4h14v9H3zM7 17h6M10 13v4', send: 'M17.500 3.500 2.500 9.300l5 1.900 1.900 5.300 2.800-3.300 3.700 2.700zM7.500 11.200l7-5.200',
+  aim: 'M10 2v3M10 15v3M2 10h3M15 10h3M10 6a4 4 0 1 0 0 8 4 4 0 0 0 0-8z', key: 'M10 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM4 17c0-3.300 2.700-5 6-5s6 1.700 6 5', left: 'm12 5-5 5 5 5', right: 'm8 5 5 5-5 5', down: 'm5 8 5 5 5-5', x: 'm5 5 10 10M15 5 5 15', ok: 'm4.500 10.500 3.700 3.700 7.300-8',
+  help: 'M10 17.500a7.500 7.500 0 1 0 0-15 7.500 7.500 0 0 0 0 15zM7.800 7.800a2.300 2.300 0 1 1 3.100 2.100c-.6.3-.9.7-.9 1.300v.5M10 14v.1',
+  moon: 'M16.500 12A7 7 0 0 1 8 3.500 7 7 0 1 0 16.500 12z', sun: 'M10 6.500a3.500 3.500 0 1 0 0 7 3.500 3.500 0 0 0 0-7zM10 2v1.500M10 16.500V18M2 10h1.500M16.500 10H18M4.300 4.300l1.100 1.100M14.600 14.600l1.100 1.100M4.300 15.700l1.100-1.100M14.600 5.400l1.100-1.100',
+};
+function icon(name, cls = '') {
+  const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg'), p = document.createElementNS(ns, 'path');
+  s.setAttribute('class', 'ic ' + cls); s.setAttribute('viewBox', '0 0 20 20'); s.setAttribute('aria-hidden', 'true'); p.setAttribute('d', ICONS[name]); s.append(p);
+  return s;
 }
+const pl = (n, a, b, c) => (n % 10 === 1 && n % 100 !== 11 ? a : n % 10 > 1 && n % 10 < 5 && (n % 100 < 10 || n % 100 > 20) ? b : c);
+const D = s => new Date(s + 'T12:00:00');
+const plus = (s, n) => { const d = D(s); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, 0)}-${String(d.getDate()).padStart(2, 0)}`; };
+const wday = s => D(s).getDay() || 7;
+const ru = s => `${D(s).getDate()} ${MONTHS[D(s).getMonth()]}`;
+const dmy = s => (s ? s.slice(0, 10).split('-').reverse().join('.') : '—');
+const CLOCK = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Asia/Tashkent', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const hm = v => (v ? CLOCK.format(new Date(v)) : '—');
+const mins = v => { const [a, b] = hm(v).split(':'); return a * 60 + +b; };
+const toMin = s => { const [a, b] = s.split(':'); return a * 60 + +b; };
+const span = m => (m >= 60 ? `${Math.floor(m / 60)} ч${m % 60 ? ` ${m % 60} мин` : ''}` : `${m} мин`);
+const when = v => (v ? `${dmy(new Date(new Date(v).getTime() + 5 * 36e5).toISOString())} ${hm(v)}` : '—');
+const path = p => `/api/s/${S.sid}${p}`;
+const hue = s => ([...s].reduce((a, c) => a + c.charCodeAt(0), 0) * 47) % 360;
+const initials = s => s.split(/\s+/).map(x => x[0]).join('').slice(0, 2);
+const avatar = (name, src, cls = 'ph') => {
+  const blank = () => h('span', { class: 'av', css: { '--h': hue(name) }, 'aria-hidden': 'true', 'data-raw': true }, initials(name));
+  if (!src) return blank();
+  const img = h('img', { class: cls, src, alt: '', loading: 'lazy' });
+  img.addEventListener('error', () => img.replaceWith(blank()));
+  return img;
+};
+const photo = id => (id ? path('/photos/' + id) : null);
+const snap = id => (id ? path(`/snaps/${id}.jpg`) : null);
+const store = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch { /* приватный режим */ } return null; };
 
-function store(key, value) {
-  try { if (value === undefined) return localStorage.getItem(key); localStorage.setItem(key, value); } catch { return null; }
-  return null;
+/* Подсказка живёт внутри открытого диалога, иначе он её закроет. Диалог при смене содержимого её не теряет. */
+const TOAST = $('toast');
+let toastTimer;
+function toast(text, bad) {
+  clearTimeout(toastTimer); const t = TOAST; t.textContent = owning() ? text : T(text); t.hidden = false;
+  ($('dlg').open ? $('dlg') : document.body).append(t);
+  toastTimer = setTimeout(() => { t.hidden = true; }, bad ? 7000 : 4000);
 }
-
-async function api(path, method = 'GET', data) {
-  const opts = { method, headers: {}, credentials: 'same-origin' };
-  if (method !== 'GET') opts.headers['X-CSRF-Token'] = state.csrf;
-  if (data !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(data); }
-  let response;
-  try { response = await fetch(path, opts); }
-  catch { throw new Error('Нет связи с сервером. Проверьте интернет и обновите страницу.'); }
-  let json = {};
-  try { json = await response.json(); } catch { /* empty */ }
-  if (response.status === 401 && path !== '/api/login') { showLogin(); throw new Error('Сессия истекла, войдите снова'); }
-  if (response.status === 404 && json.error === 'Not found') throw new Error('Сервер не знает эту функцию — похоже, он не перезапущен после обновления.');
-  if (!response.ok) throw new Error(json.error || (response.status >= 502 ? 'Сервер перезапускается или недоступен — попробуйте через минуту.' : `HTTP ${response.status}`));
-  return json;
+async function api(url, method = 'GET', data) {
+  const o = { method, headers: {}, credentials: 'same-origin' };
+  if (method !== 'GET') o.headers['X-CSRF-Token'] = S.csrf;
+  if (data !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(data); }
+  let r, body = {};
+  try { r = await fetch(url, o); } catch { throw Error('Нет связи с сервером. Проверьте интернет.'); }
+  try { body = await r.json(); } catch { /* пусто */ }
+  if (r.status === 401 && url !== '/api/login') { if (S.me) { S.me = null; showGate(); } throw Error('Войдите снова: время сеанса вышло.'); }
+  if (!r.ok) throw Error(body.error || 'Сервер не ответил. Попробуйте через минуту.');
+  return body;
 }
-
-function formData(form) {
-  const data = {};
-  for (const element of form.elements) {
-    if (!element.name) continue;
-    if (element.type === 'checkbox') data[element.name] = element.checked;
-    else data[element.name] = element.value;
-  }
-  return data;
-}
-
-function submitting(form, handler) {
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    const button = form.querySelector('button[type=submit]');
-    if (button) button.disabled = true;
-    try { await handler(formData(form), form); } catch (error) { toast(error.message, true); }
-    finally { if (button) button.disabled = false; }
+/* Форма: блокирует кнопку, показывает ошибку рядом с ней. */
+function form(cls, onsubmit, ...children) {
+  const f = h('form', { class: cls, novalidate: true }, ...children);
+  f.addEventListener('submit', async e => {
+    e.preventDefault();
+    const b = f.querySelector('button:not([type=button])'), er = f.querySelector('.er');
+    const wrong = [...f.elements].find(x => !x.checkValidity());
+    if (er) er.textContent = '';
+    if (wrong) { if (er) er.textContent = wrong.validity.valueMissing ? 'Заполните это поле' : 'Проверьте это поле'; wrong.focus(); return; }
+    const data = {};
+    for (const x of f.elements) if (x.name) { if (x.type === 'checkbox') data[x.name] = x.checked; else if (x.type !== 'radio' || x.checked) data[x.name] = x.value.trim(); }
+    b.disabled = true;
+    try { await onsubmit(data, f); } catch (err) { if (er) er.textContent = err.message; else toast(err.message, true); } finally { b.disabled = false; }
   });
-  return form;
+  return f;
+}
+const field = (label, input, hint, wide) => h('label', { class: 'f' + (wide ? ' w2' : '') }, h('span', {}, label), input, hint ? h('small', {}, hint) : null);
+const submit = (text, ...more) => h('div', { class: 'sv' }, h('button', { class: 'p' }, text), ...more, h('span', { class: 'er', role: 'alert' }));
+const btn = (text, onclick, cls = 'o') => h('button', { type: 'button', class: cls, onclick }, text);
+const seg = (options, value, onpick, label) => {
+  const box = h('div', { class: 'sg', role: 'group', 'aria-label': label });
+  for (const [v, text] of options) box.append(h('button', { type: 'button', 'aria-pressed': String(v === value), onclick: e => { for (const b of box.children) b.setAttribute('aria-pressed', String(b === e.currentTarget)); onpick(v); } }, text));
+  return box;
+};
+/* Кнопка с действием: блокируется, ошибка всплывает. */
+const run = (fn, done) => async e => { const b = e.currentTarget; b.disabled = true; try { await fn(); if (done) toast(done); } catch (err) { toast(err.message, true); } finally { b.disabled = false; } };
+
+let onClose = null;
+function dialog(title, body, wide, closed) {
+  const d = $('dlg'); if (onClose) { onClose(); onClose = null; }
+  d.className = wide ? 'wide' : '';
+  d.replaceChildren(h('div', { class: 'dh' }, h('h2', { id: 'dlg-h' }, title), h('button', { type: 'button', class: 'o icb', 'aria-label': 'Закрыть', onclick: closeDialog }, icon('x'))), body);
+  if (!TOAST.isConnected) d.append(TOAST);
+  onClose = closed || null; if (!d.open) d.showModal();
+}
+function closeDialog() { if ($('dlg').open) $('dlg').close(); }
+$('dlg').addEventListener('close', () => { document.body.append(TOAST); if (onClose) { onClose(); onClose = null; } });
+$('dlg').addEventListener('click', e => { if (e.target === $('dlg')) closeDialog(); });
+function ask(title, text, yes, danger) {
+  return new Promise(res => {
+    let ok = false;
+    dialog(title, h('div', {}, h('p', {}, text), h('div', { class: 'sv', css: { marginTop: '18px' } }, btn(yes, () => { ok = true; closeDialog(); }, danger ? 'o d' : 'p'), btn('Отмена', closeDialog))), false, () => res(ok));
+  });
+}
+function copy(text) { navigator.clipboard?.writeText(text).then(() => toast('Скопировано'), () => toast('Не удалось скопировать, выделите текст вручную', true)); }
+function save(name, text) { const a = h('a', { href: URL.createObjectURL(new Blob([text], { type: 'application/json' })), download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
+const inviteUrl = token => `${location.origin}/app#invite=${token}`;
+function inviteBox(url, text) {
+  return h('div', {}, h('p', {}, text), h('div', { class: 'code', 'data-raw': true }, url),
+    h('div', { class: 'sv', css: { marginTop: '12px' } }, btn('Скопировать', () => copy(url), 'p'), h('a', { href: 'https://t.me/share/url?url=' + encodeURIComponent(url), target: '_blank', rel: 'noopener noreferrer' }, 'Отправить в Telegram')));
 }
 
-function field(label, input) { return h('label', {}, label, input); }
-function input(name, attrs = {}) { return h('input', { name, ...attrs }); }
-function select(name, options, attrs = {}) {
-  return h('select', { name, ...attrs }, options.map(([value, text]) => h('option', { value }, text)));
+/* ------------------------------------------------------------------ вход */
+const isOwner = () => S.me?.role === 'superadmin', support = () => S.me?.support, owning = () => isOwner() && !support();
+const logo = () => { const b = $('home').cloneNode(true); b.removeAttribute('id'); const d = h('div', { class: 'logo' }); d.append(...b.childNodes); return d; };
+function prefs(tour) {
+  return [h('div', { class: 'lng', role: 'group', 'aria-label': 'Til / Язык' }, h('button', { type: 'button', 'data-lang': 'uz' }, 'O‘z'), h('button', { type: 'button', 'data-lang': 'ru', 'data-raw': true }, 'Ру')),
+    h('button', { type: 'button', class: 'icb', 'data-theme-set': true, 'aria-label': 'Сменить тему' }, icon('moon', 'moon'), icon('sun', 'sun')),
+    tour ? h('button', { type: 'button', class: 'icb', 'data-tour': true, 'aria-label': 'Обучение' }, icon('help')) : null].filter(Boolean);
 }
-function panel(title, ...children) {
-  return h('div', { class: 'panel' }, title ? h('div', { class: 'panel-title' }, typeof title === 'string' ? h('h2', {}, title) : title) : null, ...children);
+function gate(...children) {
+  $('app').hidden = true; closeDialog(); const g = $('gate'); g.hidden = false;
+  g.replaceChildren(...children, h('div', { class: 'prefs' }, prefs())); g.querySelector('input')?.focus();
 }
-function heading(eyebrow, title, text, ...tools) {
-  return h('div', { class: 'heading' }, h('div', {}, h('div', { class: 'eyebrow' }, eyebrow), h('h1', {}, title), text ? h('p', {}, text) : null),
-    tools.length ? h('div', { class: 'toolbar' }, tools) : null);
+function showGate() {
+  if (location.hash.startsWith('#invite=')) { showInvite(decodeURIComponent(location.hash.slice(8))); return; }
+  gate(form('', async d => { const r = await api('/api/login', 'POST', d); S.csrf = r.csrf; await boot(); },
+    logo(), h('h1', {}, 'Вход'), field('Логин', h('input', { name: 'username', autocomplete: 'username', required: true, maxlength: 40 })),
+    field('Пароль', h('input', { name: 'password', type: 'password', autocomplete: 'current-password', required: true, maxlength: 128 })), submit('Войти'),
+    h('p', {}, 'Забыли пароль? Попросите ссылку у администратора.')));
 }
-function empty(text) { return h('div', { class: 'empty' }, text); }
-function table(headers, rows, emptyText = 'Нет данных') {
-  return h('div', { class: 'table-wrap' }, h('table', {},
-    h('thead', {}, h('tr', {}, headers.map(x => h('th', {}, x)))),
-    h('tbody', {}, rows.length ? rows : h('tr', {}, h('td', { class: 'empty', colspan: headers.length }, emptyText)))));
+async function showInvite(token) {
+  const back = () => { history.replaceState(null, '', location.pathname); showGate(); };
+  let i;
+  try { i = await api('/api/invites/info', 'POST', { token }); } catch (e) { gate(h('form', {}, logo(), h('h1', {}, 'Ссылка не работает'), h('p', {}, e.message), btn('Ко входу', back, 'p'))); return; }
+  const reset = i.kind === 'reset';
+  gate(form('', async d => {
+    if (d.password !== d.again) throw Error('Пароли не совпадают');
+    const r = await api('/api/invites/accept', 'POST', { token, username: d.username, password: d.password });
+    S.csrf = r.csrf; history.replaceState(null, '', location.pathname); await boot();
+  }, logo(), h('h1', {}, reset ? 'Новый пароль' : 'Добро пожаловать'), h('p', { 'data-raw': true }, reset ? i.username : i.school_name),
+  reset ? null : field('Придумайте логин', h('input', { name: 'username', required: true, pattern: '[a-zA-Z0-9_.@\\-]{3,40}', autocomplete: 'username' }), 'Латинские буквы и цифры, от 3 знаков'),
+  field('Пароль', h('input', { name: 'password', type: 'password', required: true, minlength: 10, autocomplete: 'new-password' }), 'Не короче 10 знаков'),
+  field('Пароль ещё раз', h('input', { name: 'again', type: 'password', required: true, autocomplete: 'new-password' })), submit(reset ? 'Сохранить пароль' : 'Открыть кабинет')));
 }
-
-function openDialog(title, body, actions) {
-  const dialog = $('dialog');
-  const container = $('dialog-body');
-  container.replaceChildren(h('h2', {}, title), body,
-    h('div', { class: 'dialog-actions' }, actions || [], h('button', { class: 'btn secondary', type: 'button', onclick: closeDialog }, 'Закрыть')));
-  if (!dialog.open) dialog.showModal();
-}
-function closeDialog() { const d = $('dialog'); if (d.open) d.close(); }
-
-function secretBox(title, lines) {
-  openDialog(title, h('div', {},
-    h('p', { class: 'hint' }, 'Показывается один раз. Скопируйте и передайте безопасным способом.'),
-    lines.map(([label, value]) => h('div', { class: 'secret' }, h('small', {}, label), h('code', {}, value),
-      h('button', { type: 'button', class: 'mini-btn neutral', onclick: () => navigator.clipboard?.writeText(value).then(() => toast('Скопировано')) }, 'Копировать')))));
-}
-
-async function confirmDialog(message) { return window.confirm(message); }
-
-/* ------------------------------------------------------------------ auth */
-function showLogin() {
-  state.me = null;
-  $('app-view').hidden = true;
-  $('login-view').hidden = false;
-  closeDialog();
-}
-
 async function boot() {
-  try {
-    const me = await api('/api/me');
-    if (!me.user) { showLogin(); return; }
-    state.me = me.user; state.csrf = me.csrf; state.today = me.today;
-    state.bot = me.bot || null; state.restartNeeded = !!me.restart_needed;
-  } catch { showLogin(); return; }
-  $('login-view').hidden = true;
-  $('app-view').hidden = false;
-  $('user-name').textContent = state.me.full_name || state.me.username;
-  $('user-role').textContent = ROLE_NAMES[state.me.role] + (state.me.school_name ? ' · ' + state.me.school_name : '');
-  await loadSchools();
-  buildNav();
-  const initial = (location.hash || '').slice(1);
-  navigate(pages[initial] && allowed(initial) ? initial : (isSuper() && !state.sid ? 'schools' : 'overview'));
+  let me;
+  try { me = await api('/api/me'); } catch (e) { gate(h('form', {}, logo(), h('p', {}, e.message), btn('Повторить', boot, 'p'))); return; }
+  if (!me.user) { showGate(); return; }
+  Object.assign(S, { me: me.user, csrf: me.csrf, today: me.today, bot: me.bot, restart: me.restart_needed, setup: null, day: me.today, filter: 'all', q: '' });
+  S.sid = support() ? support().school_id : S.me.school_id;
+  $('gate').hidden = true; $('app').hidden = false;
+  $('org-name').textContent = support()?.school_name || S.me.school_name || S.me.username;
+  $('prefs').replaceChildren(...prefs(!owning()));
+  for (const id of ['page', 'nav', 'dlg', 'banner', 'prefs']) $(id).toggleAttribute('data-raw', owning());  // страницы владельца только на русском
+  $('prefs').querySelector('.lng').hidden = owning();
+  banners(); if (!owning()) await loadSetup();
+  nav(); route();
+}
+async function loadSetup() { try { S.setup = await api(path('/setup')); } catch (e) { toast(e.message, true); } }
+function banners() {
+  const out = [], sub = support()?.subscription || S.me.subscription;
+  if (isOwner() && S.restart) out.push(h('div', { class: 'bn bad' }, h('span', {}, 'Новая версия скачана, но сервер не перезапущен: sudo systemctl restart attendance-web')));
+  if (support()) out.push(h('div', { class: 'bn inf' }, h('span', {}, `Режим поддержки до ${hm(support().until)}. Все действия видны клиенту в журнале.`), btn('Выйти из кабинета', run(async () => { await api('/api/support', 'DELETE'); location.hash = ''; await boot(); }))));
+  if (sub) {
+    if (sub.state === 'suspended') out.push(h('div', { class: 'bn bad' }, h('span', {}, 'Доступ приостановлен. Камеры отмечают, но менять ничего нельзя. Свяжитесь с нами.')));
+    else if (sub.state === 'blocked') out.push(h('div', { class: 'bn bad' }, h('span', {}, `Подписка закончилась ${dmy(sub.paid_until)}. Камеры отмечают, но менять ничего нельзя. После оплаты всё включится сразу.`)));
+    else if (sub.state === 'grace') out.push(h('div', { class: 'bn bad' }, h('span', {}, `Подписка закончилась ${dmy(sub.paid_until)}. Всё работает до ${dmy(sub.grace_until)}, продлите её.`)));
+    else if (sub.expiring) out.push(h('div', { class: 'bn' }, h('span', {}, `${sub.state === 'trial' ? 'Пробный период' : 'Подписка'} до ${dmy(sub.paid_until)}. Продлите заранее, чтобы не было перерыва.`)));
+  }
+  $('banner').replaceChildren(...out);
 }
 
-async function loadSchools() {
-  const { schools } = await api('/api/schools');
-  state.schools = schools;
-  const sw = $('school-switch');
-  if (isSuper()) {
-    const saved = Number(store('cat.school'));
-    state.sid = schools.some(s => s.id === saved) ? saved : (schools[0] ? schools[0].id : null);
-    sw.replaceChildren(...schools.map(s => h('option', { value: s.id }, s.name)));
-    if (state.sid) sw.value = String(state.sid);
-    sw.hidden = !schools.length;
-  } else {
-    state.sid = state.me.school_id;
-    sw.hidden = true;
-  }
-  $('crumb-school').textContent = (schools.find(s => s.id === state.sid) || {}).name || 'Платформа';
-}
-
-/* ------------------------------------------------------------------ navigation */
-const NAV = [
-  ['schools', '🏫', 'Школы', 'super'],
-  ['overview', '▦', 'Обзор', 'school'],
-  ['attendance', '☷', 'Журнал', 'school'],
-  ['schedule', '◷', 'Расписание', 'school'],
-  ['students', '♙', 'Классы и ученики', 'school'],
-  ['reviews', '◎', 'Проверка AI', 'school'],
-  ['cameras', '▣', 'Камеры и AI', 'school'],
-  ['events', '≡', 'События', 'school'],
-  ['tokens', '⚿', 'Токены устройств', 'admin'],
-  ['users', '♟', 'Пользователи', 'admin'],
-  ['audit', '⎙', 'Аудит', 'admin'],
-];
-function allowed(page) {
-  const item = NAV.find(n => n[0] === page);
-  if (!item) return false;
-  if (item[3] === 'super') return isSuper();
-  if (item[3] === 'admin') return isAdmin();
-  return true;
-}
-const NAV_ICONS = {
-  overview: 'M10 3a7 7 0 1 0 7 7h-7zM12.5 2.6A7 7 0 0 1 17.4 7.5H12.5z',
-  attendance: 'M4 3h12v14H4zM7 7h6M7 10h6M7 13h4',
-  staff: 'M7 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM2 17c0-3 2-5 5-5s5 2 5 5M13 4a3 3 0 0 1 0 5M15 12c2 .5 3 2.5 3 5',
-  schedule: 'M3 5h14v12H3zM3 8.5h14M7 3v4M13 3v4',
-  students: 'M10 3 2 7l8 4 8-4zM5 9v4c0 1.5 2.2 3 5 3s5-1.5 5-3V9',
-  reviews: 'M10 4.5c-4 0-7 5.5-7 5.5s3 5.5 7 5.5 7-5.5 7-5.5-3-5.5-7-5.5zM10 12.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
-  cameras: 'M3 6h9v8H3zM12 9l5-3v8l-5-3',
-  live: 'M3 4h6v5H3zM11 4h6v5h-6zM3 11h6v5H3zM11 11h6v5h-6z',
-  events: 'M4 5h12M4 10h12M4 15h8',
-  notify: 'M17.5 3.5 2.5 9.3l5 1.9 1.9 5.3 2.8-3.3 3.7 2.7zM7.5 11.2l7-5.2',
-  telegram: 'M17.5 3.5 2.5 9.3l5 1.9 1.9 5.3 2.8-3.3 3.7 2.7zM7.5 11.2l7-5.2',
-  tokens: 'M12.5 3a4.5 4.5 0 0 0-4.3 5.8L3 14v3h3v-2h2v-2h2l1.2-1.2A4.5 4.5 0 1 0 12.5 3zM14 6.5v.1',
-  users: 'M10 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM4 17c0-3.3 2.7-5 6-5s6 1.7 6 5',
-  audit: 'M10 2.5 4 5v4.6c0 3.9 2.6 6.5 6 7.9 3.4-1.4 6-4 6-7.9V5zM7.5 10l1.8 1.8L13 8',
-  clients: 'M4 17V4h8v13M12 8h4v9M2 17h16M7 7h2M7 10h2M7 13h2',
-  schools: 'M4 17V4h8v13M12 8h4v9M2 17h16M7 7h2M7 10h2M7 13h2',
-  applications: 'M3 5h14v10H3zM3 5l7 6 7-6',
-  payments: 'M2.5 5h15v10h-15zM2.5 8.5h15M6 12h3',
-  server: 'M3 4h14v5H3zM3 11h14v5H3zM6 6.5v.1M6 13.5v.1',
-  updates: 'M16 10a6 6 0 1 1-1.8-4.3M16 3v3.5h-3.5',
-};
-function navIcon(page) {
-  const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg'), path = document.createElementNS(NS, 'path');
-  svg.setAttribute('class', 'ic'); svg.setAttribute('viewBox', '0 0 20 20'); svg.setAttribute('aria-hidden', 'true');
-  path.setAttribute('d', NAV_ICONS[page] || NAV_ICONS.events); svg.append(path);
-  return svg;
-}
-function buildNav() {
-  $('nav').replaceChildren(...NAV.filter(n => allowed(n[0])).map(([page, , label]) =>
-    h('button', { class: 'nav', 'data-page': page, type: 'button', onclick: () => navigate(page) }, navIcon(page), h('span', {}, label))));
-}
-async function navigate(page) {
-  if (!allowed(page)) page = 'overview';
-  const item = NAV.find(n => n[0] === page);
-  if (item[3] !== 'super' && !state.sid) {
-    page = isSuper() ? 'schools' : page;
-  }
-  state.page = page;
-  history.replaceState(null, '', '#' + page);
-  document.querySelectorAll('.nav').forEach(b => b.classList.toggle('active', b.dataset.page === page));
-  $('crumb').textContent = NAV.find(n => n[0] === page)[2];
-  const content = $('content');
-  content.replaceChildren(h('div', { class: 'loading' }, 'Загрузка…'));
-  try {
-    const node = await pages[page]();
-    if (state.page === page) content.replaceChildren(node);
-  } catch (error) {
-    content.replaceChildren(panel(null, h('div', { class: 'form-error' }, error.message)));
-  }
-  window.scrollTo({ top: 0 });
-}
-const refresh = () => navigate(state.page);
-
-/* ------------------------------------------------------------------ pages */
+/* ------------------------------------------------------------------ разделы */
 const pages = {};
-
-pages.schools = async () => {
-  await loadSchools();
-  const rows = state.schools.map(s => h('tr', {},
-    h('td', {}, h('strong', {}, s.name), h('div', { class: 'device-meta' }, s.city || '')),
-    h('td', {}, s.classes), h('td', {}, s.students), h('td', {}, s.cameras), h('td', {}, s.users),
-    h('td', {}, `${s.seen_today} / ${s.students}`),
-    h('td', { class: 'actions' },
-      h('button', { class: 'mini-btn neutral', type: 'button', onclick: () => selectSchool(s.id, 'overview') }, 'Открыть'),
-      h('button', { class: 'mini-btn', type: 'button', onclick: () => deleteSchool(s) }, 'Удалить'))));
-  const form = submitting(h('form', {},
-    field('Название школы', input('name', { required: true, maxlength: 120, placeholder: 'Школа №45' })),
-    field('Город', input('city', { maxlength: 80, placeholder: 'Ташкент' })),
-    field('Опоздание после начала урока, мин', input('late_grace_min', { type: 'number', min: 0, max: 60, value: 10 })),
-    h('button', { class: 'btn primary', type: 'submit' }, 'Создать школу')), async data => {
-    data.late_grace_min = Number(data.late_grace_min);
-    const school = await api('/api/schools', 'POST', data);
-    toast('Школа создана');
-    await loadSchools();
-    selectSchool(school.id, 'schools');
-  });
-  return h('div', {}, heading('PLATFORM', 'Школы', 'Все подключённые школы. Данные каждой школы изолированы друг от друга.'),
-    h('div', { class: 'twocol form-layout' },
-      panel('Список школ', table(['Школа', 'Классы', 'Ученики', 'Камеры', 'Польз.', 'Замечены сегодня', ''], rows, 'Школ пока нет')),
-      panel('Новая школа', form, h('div', { class: 'note' }, 'После создания добавьте администратора школы в разделе «Пользователи», затем классы, учеников с фото, камеры и расписание.'))));
-};
-
-async function deleteSchool(s) {
-  const typed = window.prompt(`Удаление школы удалит ВСЕ её данные: учеников, фото, события, пользователей.\nВведите название школы для подтверждения:\n${s.name}`);
-  if (typed !== s.name) { if (typed !== null) toast('Название не совпало — удаление отменено', true); return; }
-  try { await api(`/api/s/${s.id}`, 'DELETE'); toast('Школа удалена'); if (state.sid === s.id) store('cat.school', ''); await loadSchools(); refresh(); }
-  catch (e) { toast(e.message, true); }
+const CLIENT = [['today', 'Сегодня'], ['staff', 'Сотрудники'], ['review', 'Проверка'], ['cameras', 'Камеры'], ['setup', 'Настройка']];
+const OWNER = [['clients', 'Клиенты'], ['apps', 'Заявки'], ['payments', 'Оплаты'], ['server', 'Сервер']];
+const badges = () => (owning() ? { apps: S.newApps } : { review: S.setup?.pending_reviews, setup: S.setup ? setupLeft() : 0 });
+function nav() {
+  const b = badges(), at = current()[0];
+  $('nav').replaceChildren(...(owning() ? OWNER : CLIENT).map(([id, text]) => h('button', { type: 'button', id: 'n-' + id, 'aria-current': (at === id || (at === 'person' && id === 'today')) && 'page', onclick: () => go(id) }, icon(id), text, b[id] ? h('b', {}, b[id]) : null)));
 }
-
-function selectSchool(id, page) {
-  state.sid = id;
-  store('cat.school', String(id));
-  $('school-switch').value = String(id);
-  $('crumb-school').textContent = (state.schools.find(s => s.id === id) || {}).name || '';
-  state.cache = {};
-  navigate(page || state.page);
-}
-
-async function classesList() {
-  const { classes } = await api(sPath('/classes'));
-  return classes;
-}
-
-function classPicker(classes, current, onChange) {
-  const sel = h('select', { class: 'datepick', 'aria-label': 'Класс' }, classes.map(c => h('option', { value: c.id }, c.name)));
-  if (current) sel.value = String(current);
-  sel.addEventListener('change', () => onChange(Number(sel.value)));
-  return h('label', {}, 'Класс', sel);
-}
-function datePicker(value, onChange) {
-  const d = h('input', { type: 'date', class: 'datepick', value, max: state.today });
-  d.addEventListener('change', () => d.value && onChange(d.value));
-  return h('label', {}, 'Дата', d);
-}
-
-pages.overview = async () => {
-  const date = state.cache.date || state.today;
-  const o = await api(sPath('/overview?date=' + date));
-  const st = o.stats;
-  const stats = h('div', { class: 'stats' },
-    statCard('Учеников', st.students, `${st.ai_ready} с фото, готовыми для AI`),
-    statCard('Замечены', st.seen_today, 'Камера, СКУД или отметка учителя'),
-    statCard('Не замечены', st.not_seen, 'Ни камера, ни СКУД, ни учитель не отметили сегодня'),
-    statCard('Камеры онлайн', `${st.cameras_online}/${st.cameras}`, 'По сигналам AI-воркера (3 мин)'));
-  const alerts = [];
-  if (st.pending_reviews) alerts.push(h('div', { class: 'alert warn' }, `Ожидают проверки учителем: ${st.pending_reviews} распознаваний с низкой уверенностью. `,
-    h('button', { class: 'link-btn', type: 'button', onclick: () => navigate('reviews') }, 'Проверить →')));
-  if (st.no_photo) alerts.push(h('div', { class: 'alert' }, `У ${st.no_photo} учеников нет фото — AI не сможет их распознать.`));
-  const offline = o.cameras.filter(c => !c.online && c.kind === 'classroom');
-  if (offline.length) alerts.push(h('div', { class: 'alert bad' }, `Нет сигнала от камер: ${offline.map(c => c.name).join(', ')}. Уроки в этих кабинетах будут помечены «нет данных» — отметьте вручную.`));
-
-  const lessons = o.lessons.map(l => h('div', { class: 'event-item' },
-    h('div', { class: 'event-icon ' + (l.state === 'in_progress' ? 'verified' : '') }, l.state === 'in_progress' ? '●' : l.state === 'finished' ? '✓' : '◷'),
-    h('div', { class: 'event-body' }, h('strong', {}, `${l.class_name} · ${l.subject}`),
-      h('small', {}, `${l.start_time}–${l.end_time} · ${l.teacher || 'учитель не указан'} · ${l.camera_name || 'без камеры'}`)),
-    !l.camera_id ? tag('без камеры', 'dim') : l.state === 'finished' ? tag('завершён', 'muted') : tag(l.camera_online ? 'камера онлайн' : 'камера офлайн', l.camera_online ? 'good' : 'bad'),
-    h('button', { class: 'mini-btn neutral', type: 'button', onclick: () => { state.cache.classId = l.class_id; state.cache.date = date; navigate('attendance'); } }, 'Журнал')));
-  const events = o.events.map(eventItem);
-  return h('div', {},
-    heading('CONTROL CENTER', o.school.name, `Сводка на ${date} (${o.timezone}).`, datePicker(date, d => { state.cache.date = d; refresh(); }),
-      h('button', { class: 'btn secondary', type: 'button', onclick: refresh }, '↻ Обновить')),
-    stats, alerts.length ? h('div', { class: 'alerts' }, alerts) : null,
-    h('div', { class: 'twocol' },
-      panel(`Уроки: ${WEEKDAYS_FULL[new Date(date + 'T12:00:00').getDay() || 7]}`, lessons.length ? lessons : empty('В этот день уроков нет.')),
-      panel(h('div', { class: 'panel-title-row' }, h('h2', {}, 'Последние события'),
-        h('button', { class: 'link-btn', type: 'button', onclick: () => navigate('events') }, 'Все →')), events.length ? events : empty('Событий нет.'))));
-};
-
-function statCard(label, value, hint) {
-  return h('div', { class: 'stat' }, h('span', {}, label), h('strong', {}, value), h('small', {}, hint));
-}
-function eventItem(e) {
-  const ok = e.verified;
-  return h('div', { class: 'event-item' },
-    h('div', { class: 'event-icon ' + (ok ? 'verified' : '') }, ok ? '✓' : e.review_status === 'pending' ? '?' : '◌'),
-    h('div', { class: 'event-body' }, h('strong', {}, e.full_name ? `${e.full_name} (${e.class_name})` : EVENT_NAMES[e.event_type] || e.event_type),
-      h('small', {}, `${e.camera_name} · ${EVENT_NAMES[e.event_type] || e.event_type}${e.confidence ? ' · ' + pct(e.confidence) : ''}`)),
-    h('span', { class: 'time' }, fmtTime(e.occurred_at)));
-}
-
-pages.attendance = async () => {
-  const classes = await classesList();
-  if (!classes.length) return h('div', {}, heading('ATTENDANCE', 'Журнал посещаемости'), panel(null, empty('Сначала создайте классы и расписание.')));
-  const classId = classes.some(c => c.id === state.cache.classId) ? state.cache.classId : classes[0].id;
-  state.cache.classId = classId;
-  const date = state.cache.date || state.today;
-  const a = await api(sPath(`/attendance?class_id=${classId}&date=${date}`));
-  const legend = h('div', { class: 'legend' }, ['present', 'late', 'absent', 'excused', 'not_seen', 'needs_review', 'no_data'].map(s => statusTag(s)));
-  let body;
-  if (!a.lessons.length) body = empty(`У класса ${a.class.name} нет уроков в этот день (${WEEKDAYS_FULL[a.weekday]}).`);
-  else {
-    const head = ['Ученик', ...a.lessons.map(l => h('div', { class: 'lesson-head' }, h('b', {}, `${l.start_time}–${l.end_time}`), h('span', {}, l.subject),
-      l.camera_id ? h('small', { class: l.coverage !== null && l.coverage < 0.6 && l.state !== 'upcoming' ? 'bad-text' : '' },
-        `${l.camera_name} · покрытие ${pct(l.coverage)}`) : h('small', {}, 'без камеры')))];
-    const rows = a.rows.map(r => h('tr', {}, h('td', {}, h('strong', {}, r.student.full_name), h('div', { class: 'device-meta' }, r.student.code)),
-      a.lessons.map(l => {
-        const c = r.cells[String(l.id)];
-        const title = [c.source === 'manual' ? `Отмечено вручную${c.by ? ': ' + c.by : ''}` : c.source === 'ai' ? 'По камере (AI)' : c.source === 'entry' ? 'По входу (СКУД/камера входа)' : '',
-          c.first_seen ? 'замечен в ' + fmtTime(c.first_seen) : '', c.note || ''].filter(Boolean).join(' · ');
-        return h('td', { class: 'cell' }, h('button', { type: 'button', class: 'cell-btn', title, disabled: c.status === 'upcoming' || date > state.today,
-          onclick: () => markDialog(r.student, l, c, date) }, statusTag(c.status), c.source === 'manual' ? h('span', { class: 'manual-dot', title: 'ручная отметка' }, '✎') : null,
-          c.first_seen ? h('small', {}, fmtTime(c.first_seen)) : null));
-      })));
-    body = table(head, rows, 'В классе нет учеников');
+const current = () => { const p = decodeURIComponent(location.hash.slice(1)).split('/'); return pages[p[0]] && (OWNER.some(x => x[0] === p[0]) ? owning() : !owning()) ? p : [owning() ? 'clients' : 'today']; };
+function go(hash) { if (location.hash === '#' + hash) route(); else location.hash = hash; }
+let ticket = 0, leave = null;
+async function route(keep) {
+  if (!S.me) return;
+  if (location.hash.startsWith('#invite=')) { showInvite(decodeURIComponent(location.hash.slice(8))); return; }
+  const [page, ...args] = current(), mine = ++ticket, box = $('page');
+  if (leave) { leave(); leave = null; }
+  if (keep !== true) { closeDialog(); box.replaceChildren(h('div', { class: 'load' }, 'Загружаем…')); }
+  nav();
+  const y = box.scrollTop;
+  try {
+    const node = await pages[page](...args);
+    if (mine !== ticket) return;
+    box.replaceChildren(node); box.scrollTop = keep === true ? y : 0;
+  } catch (e) {
+    if (mine === ticket && keep !== true) box.replaceChildren(h('div', { class: 'none' }, h('b', {}, 'Не открылось'), e.message, h('br'), btn('Повторить', () => route())));
   }
-  return h('div', {},
-    heading('ATTENDANCE', 'Журнал посещаемости', `Порог опоздания: ${a.late_grace_min} мин. Ручная отметка учителя всегда важнее автоматической.`,
-      classPicker(classes, classId, id => { state.cache.classId = id; refresh(); }), datePicker(date, d => { state.cache.date = d; refresh(); }),
-      h('button', { class: 'btn secondary', type: 'button', onclick: refresh }, '↻')),
-    panel(h('div', { class: 'panel-title-row' }, h('h2', {}, `${a.class.name} · ${WEEKDAYS_FULL[a.weekday]}, ${a.date}`), legend), body),
-    h('div', { class: 'note' }, h('b', {}, 'Как читать: '), 'отметки ставятся автоматически по камерам и расписанию. «Отсутствует» — камера исправно работала весь урок, а ребёнка в кадре не было. «Нет данных» — камера была офлайн: система не гадает и просит отметить вручную. Любую отметку можно исправить кликом — ручная всегда главнее.'));
+}
+const again = async () => { if (!owning()) await loadSetup(); return route(true); };
+addEventListener('hashchange', () => route());
+$('home').addEventListener('click', () => go(owning() ? 'clients' : 'today'));
+$('logout').addEventListener('click', async () => { try { await api('/api/logout', 'POST', {}); } catch { /* уже вышли */ } S.me = null; history.replaceState(null, '', location.pathname); showGate(); });
+
+/* ------------------------------------------------------------------ шкала времени */
+const STATUS = { present: ['Вовремя', 'ok'], late: ['Опоздание', 'warn'], absent: ['Не было', 'bad'], excused: ['Уважительная причина', 'acc'], not_seen: ['Ещё нет', ''],
+  no_data: ['Нет данных: камеры молчали', ''], needs_review: ['Нужна проверка', 'warn'], upcoming: ['День не начался', ''], day_off: ['Выходной', ''] };
+function range(rows, o) {
+  let a = toMin(o.staff_start) - 60, b = toMin(o.staff_end) + 60;
+  for (const r of rows) for (const [x, y] of r.segments) { a = Math.min(a, mins(x) - 15); b = Math.max(b, mins(y) + 15); }
+  return [Math.max(0, Math.floor(a / 60) * 60), Math.min(1440, Math.ceil(b / 60) * 60)];
+}
+const pos = (m, [a, b]) => Math.min(100, Math.max(0, (m - a) / (b - a) * 100)) + '%';
+const wid = (x, y, [a, b]) => Math.max(0, (Math.min(y, b) - Math.max(x, a)) / (b - a) * 100) + '%';
+function hours(rg) {
+  const box = h('div', { class: 'tl' }), step = innerWidth < 680 ? 180 : innerWidth < 1100 ? 120 : 60;
+  for (let m = Math.ceil(rg[0] / step) * step; m <= rg[1]; m += step) if (m > rg[0] && m < rg[1]) box.append(h('span', { css: { left: pos(m, rg) } }, String(m / 60).padStart(2, '0') + ':00'));
+  return box;
+}
+const NAMES = { in: 'На месте', out: 'Вне здания', unknown: 'Уход не виден' };
+function bar(r, rg, o, day, empty) {
+  const box = h('div', { class: 'tl' }), grid = h('div', { class: 'g' }), s = r.segments, a = toMin(o.staff_start), b = toMin(o.staff_end);
+  for (let m = Math.ceil(rg[0] / 60) * 60 + 0; m < rg[1]; m += 60) if (m > rg[0]) grid.append(h('i', { css: { left: pos(m, rg) } }));
+  box.append(grid);
+  if (r.status !== 'day_off') box.append(h('div', { class: 'day', css: { left: pos(a, rg), width: wid(a, b, rg) } }));
+  s.forEach(([x, y, k], i) => {
+    const m1 = mins(x), m2 = Math.max(mins(y), m1 + 1);
+    box.append(h('div', { class: `s ${k}${i ? '' : ' f'}${i === s.length - 1 ? ' l' : ''}`, title: k === 'unknown' ? `${T(NAMES[k])}, ${T('последний проход')} ${hm(x)}` : `${T(NAMES[k])} ${hm(x)}–${hm(y)}, ${T(span(m2 - m1))}`, css: { left: pos(m1, rg), width: wid(m1, m2, rg) } }));
+  });
+  if (!s.length && empty) box.append(h('em', {}, empty));
+  if (day === S.today) { const n = mins(new Date()); if (n > rg[0] && n < rg[1]) box.append(h('div', { class: 'now', css: { left: pos(n, rg) } })); }
+  return box;
+}
+const clock = m => `${Math.floor(m / 60)}:${String(m % 60).padStart(2, 0)}`;
+function total(r) {
+  if (!r.first_seen) return h('div', { class: 'hm' });
+  return h('div', { class: 'hm' }, r.worked_min === null ? h('small', {}, 'уход не виден') : clock(r.worked_min), r.out_min ? h('small', { class: 'red' }, `вне здания ${clock(r.out_min)}`) : null);
+}
+const legend = () => h('div', { class: 'lgd' }, [['in', 'На месте'], ['out', 'Вне здания'], ['unknown', 'Камера не видела ухода']].map(([k, t]) => h('span', {}, h('i', { class: 's ' + k }), t)));
+
+/* ------------------------------------------------------------------ сегодня */
+const came = r => ['present', 'late'].includes(r.status);
+const dayOver = (r, d) => d.date < S.today || mins(new Date()) >= toMin(d.staff_end);
+function groups(d) {
+  const live = d.date === S.today;
+  if (live) return [
+    ['here', 'На месте', 'var(--okb)', r => r.inside],
+    ['out', 'Вышли', 'var(--badb)', r => came(r) && !r.inside && !!r.first_seen && !dayOver(r, d)],
+    ['gone', 'Закончили', 'var(--fill)', r => came(r) && !r.inside && (!r.first_seen || dayOver(r, d))],
+    ['none', 'Не пришли', 'var(--wait)', r => !came(r)]];
+  return [['ontime', 'Вовремя', 'var(--okb)', r => r.status === 'present'], ['late', 'Опоздали', 'var(--warnb)', r => r.status === 'late'], ['none', 'Не пришли', 'var(--wait)', r => !came(r)]];
+}
+function say(r, d) {
+  if (r.inside) return [r.status === 'late' ? `Опоздание, на месте с ${hm(r.first_seen)}` : `На месте с ${hm(r.first_seen)}`, r.status === 'late' ? 'warn' : 'ok'];
+  if (came(r) && r.first_seen) {
+    if (d.date === S.today && !dayOver(r, d) && r.left_at) return [`Нет на месте с ${hm(r.left_at)}`, 'bad'];
+    if (r.left_early) return [`Уход раньше, в ${hm(r.left_at)}`, 'bad'];
+    return [r.status === 'late' ? `Опоздание, приход в ${hm(r.first_seen)}` : `Приход в ${hm(r.first_seen)}`, r.status === 'late' ? 'warn' : 'ok'];
+  }
+  return STATUS[r.status] || [r.status, ''];
+}
+const dayTitle = s => (s === S.today ? 'Сегодня' : s === plus(S.today, -1) ? 'Вчера' : ru(s));
+function dayNav(day, step, text, pick) {
+  const input = h('input', { type: 'date', value: day, max: S.today, 'aria-label': 'Выбрать день' });
+  input.addEventListener('change', () => { if (input.value) pick(input.value > S.today ? S.today : input.value); });
+  input.addEventListener('click', () => { try { input.showPicker(); } catch { /* старый браузер */ } });
+  return h('div', { class: 'dn' }, h('button', { type: 'button', 'aria-label': 'Назад', onclick: () => pick(plus(day, -step)) }, icon('left')), h('label', {}, text, input),
+    h('button', { type: 'button', 'aria-label': 'Вперёд', disabled: plus(day, step) > S.today && step === 1 || (step === 7 && plus(day, 8 - wday(day)) > S.today), onclick: () => { const n = plus(day, step); pick(n > S.today ? S.today : n); } }, icon('right')));
+}
+pages.today = async () => {
+  const d = await api(path('/staff/attendance?date=' + S.day)), rg = range(d.rows, d), G = groups(d), live = d.date === S.today;
+  if (!d.rows.length) return h('div', { class: 'none' }, h('b', {}, 'Добавьте сотрудников'), 'Загрузите список из Excel или Word. Потом подключите камеры на входе, и здесь появится, кто пришёл.', h('br'), btn('Открыть настройку', () => go('setup'), 'p'));
+  if (!['all', 'late', 'left'].includes(S.filter) && !G.some(g => g[0] === S.filter)) S.filter = 'all';
+  const root = h('div', {}), list = h('div', {}), late = d.rows.filter(r => r.status === 'late'), outs = d.rows.filter(r => r.out_min > 0);
+  const tabs = h('div', { id: 'tabs', role: 'group', 'aria-label': 'Кто где' }, G.map(([k, name, c, f]) => {
+    const n = d.rows.filter(f).length;
+    return h('button', { type: 'button', 'data-k': k, css: { '--w': Math.max(n, .01), '--c': c }, onclick: () => { S.filter = S.filter === k ? 'all' : k; draw(); } }, h('i'), h('b', {}, n), h('span', {}, name));
+  }));
+  const chip = (k, text) => h('button', { type: 'button', class: 'chip', 'data-k': k, onclick: () => { S.filter = S.filter === k ? 'all' : k; draw(); } }, text);
+  const q = h('input', { type: 'search', placeholder: 'Найти сотрудника', 'aria-label': 'Найти сотрудника', value: S.q }); q.addEventListener('input', () => { S.q = q.value; draw(); });
+  const bars = h('div', { class: 'fl' }, q, live && late.length ? chip('late', `Опоздали: ${late.length}`) : null, outs.length ? chip('left', `Выходили: ${outs.length}`) : null,
+    h('span', { class: 'sp' }), late.length && live && S.bot ? btn('Написать опоздавшим', () => writeTo(late.map(r => r.person))) : null, btn('Табель в Excel', exportDialog));
+  function draw() {
+    const f = S.filter === 'late' ? r => r.status === 'late' : S.filter === 'left' ? r => r.out_min > 0 : G.find(g => g[0] === S.filter)?.[3] || (() => true), s = S.q.trim().toLowerCase();
+    root.querySelectorAll('[data-k]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.k === S.filter)));
+    const rows = d.rows.filter(r => f(r) && (!s || (r.person.full_name + ' ' + r.person.position).toLowerCase().includes(s)));
+    list.replaceChildren(h('div', { class: 'tr hr', 'aria-hidden': 'true' }, h('div', { class: 'wh' }), hours(rg), h('div', { class: 'hm' }, 'На месте')), ...rows.map(r => {
+      const [text, cls] = say(r, d);
+      return h('button', { type: 'button', class: 'tr', onclick: () => go(`person/${r.person.id}/${d.date}`) },
+        h('div', { class: 'wh' }, avatar(r.person.full_name, snap(r.snap_id) || photo(r.person.photo_id)), h('div', {}, h('b', { 'data-raw': true }, r.person.full_name), h('small', { class: 'st ' + cls }, text))), bar(r, rg, d, d.date), total(r));
+    }), rows.length ? legend() : h('div', { class: 'none' }, 'Здесь никого нет'));
+  }
+  const wd = DAYNAMES[wday(d.date)], notes = [];
+  if (!d.gate_cameras) notes.push(h('div', { class: 'nt warn' }, 'Камер на входе пока нет, поэтому приход не отмечается. ', h('button', { type: 'button', class: 'lk', onclick: () => go('setup/cameras') }, 'Добавить камеры')));
+  else if (d.workday && !d.gate_worked && (!live || mins(new Date()) > toMin(d.staff_start))) notes.push(h('div', { class: 'nt warn' }, 'Камеры на входе в этот день молчали. Прогул никому не ставим. ', h('button', { type: 'button', class: 'lk', onclick: () => go('cameras') }, 'Проверить камеры')));
+  if (!d.workday) notes.push(h('div', { class: 'nt' }, 'По вашему графику это выходной.'));
+  root.append(h('div', { class: 'top' }, h('div', {}, h('h1', {}, dayTitle(d.date)), h('p', {}, `${live ? ru(d.date) + ', ' : ''}${wd}, рабочий день ${d.staff_start}–${d.staff_end}`)),
+    live ? null : btn('Сегодня', () => { S.day = S.today; route(); }), dayNav(S.day, 1, live ? ru(S.day) : dmy(S.day), v => { S.day = v; S.filter = 'all'; route(); })), ...notes.map(n => { n.style.margin = '0 0 16px'; return n; }), tabs, bars, list);
+  draw();
+  if (live) { const t = setInterval(() => { if (!document.hidden && !$('dlg').open && document.activeElement !== q) route(true); }, 30000); leave = () => clearInterval(t); }
+  return root;
 };
 
-function markDialog(student, lesson, cell, date) {
-  const note = h('input', { maxlength: 200, placeholder: 'Комментарий (необязательно)', value: cell.note || '' });
-  const choose = status => async () => {
-    try { await api(sPath('/marks'), 'PUT', { student_id: student.id, lesson_id: lesson.id, day: date, status, note: note.value }); closeDialog(); toast('Отметка сохранена'); refresh(); }
-    catch (e) { toast(e.message, true); }
+function exportDialog() {
+  const first = S.day.slice(0, 8) + '01';
+  dialog('Табель в Excel', form('fs', async d => { location.href = path('/export/staff.csv?' + new URLSearchParams({ from: d.from, to: d.to })); closeDialog(); },
+    field('С', h('input', { type: 'date', name: 'from', value: first, max: S.today, required: true })), field('По', h('input', { type: 'date', name: 'to', value: S.day, max: S.today, required: true })),
+    h('p', { class: 'w2' }, 'По каждому дню: когда пришёл и ушёл, сколько был на месте и сколько выходил. Не больше 62 дней.'), submit('Скачать')));
+}
+function writeTo(people) {
+  dialog(people.length === 1 ? 'Написать сотруднику' : 'Написать опоздавшим', form('fs', async d => {
+    const r = await api(path('/messages'), 'POST', { person_ids: people.map(p => p.id), text: d.text });
+    dialog('Готово', h('div', {}, h('p', {}, `Отправлено: ${r.reached}`), r.without_telegram.length ? h('div', { class: 'nt warn' }, 'Не подключены к Telegram: ', h('span', { 'data-raw': true }, r.without_telegram.join(', '))) : null));
+  }, h('p', { class: 'w2', 'data-raw': true }, people.map(p => p.full_name).join(', ')), field('Сообщение в Telegram', h('textarea', { name: 'text', rows: 3, required: true, maxlength: 1000, placeholder: 'Зайдите, пожалуйста, к директору' }), null, true), submit('Отправить')));
+}
+function markDialog(p, r, day) {
+  const note = h('input', { maxlength: 200, value: r.note || '', placeholder: 'Больничный, командировка' });
+  const set = status => run(async () => { await api(path('/staff/marks'), 'PUT', { staff_id: p.id, day, status, note: note.value }); closeDialog(); route(true); }, 'Отметка сохранена');
+  dialog(`Отметка за ${ru(day)}`, h('div', {}, h('p', {}, 'Ваша отметка главнее камеры. Время проходов не меняется.'), h('div', { class: 'mk' }, [['present', 'Вовремя'], ['late', 'Опоздание'], ['absent', 'Не было'], ['excused', 'Уважительная причина']].map(([k, t]) => h('button', { type: 'button', class: r.status === k ? 'p' : 'o', onclick: set(k) }, t))),
+    h('div', { class: 'fs' }, field('Комментарий', note, null, true)), r.source === 'manual' ? h('div', { class: 'sv', css: { marginTop: '14px' } }, btn('Вернуть отметку камеры', set('clear'))) : null));
+}
+
+/* ------------------------------------------------------------------ один сотрудник */
+pages.person = async (id, day) => {
+  day = /^\d{4}-\d\d-\d\d$/.test(day || '') ? day : S.today;
+  const w = await api(path(`/staff/${+id}/week?date=${day}`)), p = w.person, rg = range(w.days, w), goDay = d => { history.replaceState(null, '', `#person/${p.id}/${d}`); route(true); };
+  const cur = w.days.find(x => x.date === day), past = w.days.filter(x => x.date <= S.today), sum = k => past.reduce((a, x) => a + (x[k] || 0), 0);
+  const line = x => {
+    const [text, cls] = x.date > S.today ? ['', ''] : x.first_seen || x.source === 'manual' ? (x.left_early ? ['Уход раньше', 'bad'] : STATUS[x.status]) : STATUS[x.status];
+    return h('button', { type: 'button', class: 'tr' + (x.workday ? '' : ' off'), 'aria-pressed': String(x.date === day), disabled: x.date > S.today, onclick: () => goDay(x.date) },
+      h('div', { class: 'wh' }, h('b', {}, `${WD[x.weekday]}, ${ru(x.date)}`), h('small', { class: text ? 'st ' + cls : '' }, text)), bar(x, rg, w, x.date), total(x));
   };
-  openDialog(`${student.full_name}`, h('div', {},
-    h('p', { class: 'hint' }, `${lesson.subject}, ${lesson.start_time}–${lesson.end_time}, ${date}. Сейчас: `, statusTag(cell.status)),
-    h('div', { class: 'mark-buttons' }, ['present', 'late', 'absent', 'excused'].map(s =>
-      h('button', { type: 'button', class: 'btn secondary', onclick: choose(s) }, STATUS[s][0]))),
-    note,
-    cell.source === 'manual' ? h('button', { type: 'button', class: 'link-btn', onclick: choose('clear') }, 'Убрать ручную отметку (вернуть автоматическую)') : null));
+  const cards = cur.pass_list.map(e => {
+    const out = e.kind === 'exit', im = e.has_snap ? h('img', { class: 'im', src: snap(e.id), alt: `Фото прохода в ${hm(e.occurred_at)}`, loading: 'lazy' }) : h('div', { class: 'im' }, 'Фото нет');
+    return h('button', { type: 'button', onclick: () => passDialog(p, e, day) }, im, h('div', { class: 'tx' }, h('b', {}, hm(e.occurred_at)), h('span', { class: 'tg ' + (e.review_status === 'pending' ? 'warn' : out ? 'out' : 'in') }, e.review_status === 'pending' ? 'Проверить' : out ? 'Выход' : 'Вход'), h('small', { 'data-raw': true }, e.camera_name)));
+  });
+  return h('div', {}, h('button', { type: 'button', class: 'bk', onclick: () => { S.day = day; go('today'); } }, icon('left'), 'Все сотрудники'),
+    h('div', { class: 'top' }, h('div', { class: 'pr' }, avatar(p.full_name, photo(p.photo_id)), h('div', {}, h('h1', { 'data-raw': true }, p.full_name), h('p', { 'data-raw': true }, p.position || p.code))),
+      btn('Карточка', () => personDialog(p.id)), p.telegram && S.bot ? btn('Написать', () => writeTo([p])) : null, dayNav(day, 7, `${dmy(w.from).slice(0, 5)} – ${dmy(w.to).slice(0, 5)}`, goDay)),
+    h('div', { class: 'wk' }, h('div', { class: 'tr hr', 'aria-hidden': 'true' }, h('div', { class: 'wh' }), hours(rg), h('div', { class: 'hm' }, 'На месте')), w.days.map(line)),
+    h('div', { class: 'tot' }, h('div', {}, h('b', {}, span(sum('worked_min'))), 'на месте за неделю'), h('div', {}, h('b', {}, span(sum('out_min'))), 'вне здания в рабочее время'), h('div', {}, h('b', {}, past.filter(x => x.status === 'late').length), 'опозданий')),
+    h('div', { class: 'top', css: { marginBottom: '0' } }, h('div', {}, h('h2', {}, `Проходы за ${ru(day)}: ${cur.pass_list.length}`), cur.note ? h('p', { 'data-raw': true }, cur.note) : null), btn('Исправить отметку', () => markDialog(p, cur, day))),
+    cards.length ? h('div', { class: 'ps' }, cards) : h('div', { class: 'none' }, 'В этот день проходов нет'));
+};
+function passDialog(p, e, day) {
+  const fig = (el, cap) => h('figure', {}, el, h('figcaption', {}, cap));
+  dialog(`${hm(e.occurred_at)}, ${T(e.kind === 'exit' ? 'выход' : 'вход')}`, h('div', {}, h('div', { class: 'two', css: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' } },
+    fig(avatar(p.full_name, photo(p.photo_id)), 'Фото из карточки'), fig(e.has_snap ? h('img', { src: snap(e.id), alt: 'Фото прохода' }) : h('div', { class: 'im' }, 'Фото нет'), 'Фото с камеры')),
+  h('dl', { class: 'sm', css: { marginTop: '16px' } }, h('div', {}, h('dt', {}, 'Камера'), h('dd', { 'data-raw': true }, e.camera_name)), h('div', {}, h('dt', {}, 'Дата'), h('dd', {}, ru(day))), e.confidence ? h('div', {}, h('dt', {}, 'Сходство'), h('dd', {}, Math.round(e.confidence * 100) + '%')) : null),
+  e.review_status === 'pending' ? h('div', { class: 'sv' }, decide(e.id, 'confirm', 'Да, это он', 'p'), decide(e.id, 'reject', 'Нет, не он')) : null), true);
 }
 
-pages.schedule = async () => {
-  const [classes, camerasResp] = await Promise.all([classesList(), api(sPath('/cameras'))]);
-  if (!classes.length) return h('div', {}, heading('SCHEDULE', 'Расписание'), panel(null, empty('Сначала создайте классы в разделе «Классы и ученики».')));
-  const classId = classes.some(c => c.id === state.cache.classId) ? state.cache.classId : classes[0].id;
-  state.cache.classId = classId;
-  const { lessons } = await api(sPath('/lessons?class_id=' + classId));
-  const cams = camerasResp.cameras.filter(c => c.kind === 'classroom');
-  const days = [1, 2, 3, 4, 5, 6].concat(lessons.some(l => l.weekday === 7) ? [7] : []);
-  const week = h('div', { class: 'week' }, days.map(d => h('div', { class: 'day' }, h('div', { class: 'day-title' }, WEEKDAYS_FULL[d]),
-    lessons.filter(l => l.weekday === d).map(l => h('div', { class: 'lesson' },
-      h('b', {}, `${l.start_time}–${l.end_time}`), h('span', {}, l.subject),
-      h('small', {}, [l.teacher, l.camera_name ? '📷 ' + l.camera_name : 'без камеры'].filter(Boolean).join(' · ')),
-      isAdmin() ? h('button', { class: 'x-btn', type: 'button', title: 'Удалить урок', onclick: async () => {
-        if (!await confirmDialog(`Удалить урок «${l.subject}» ${WEEKDAYS[l.weekday]} ${l.start_time}?`)) return;
-        try { await api(sPath('/lessons/' + l.id), 'DELETE'); toast('Урок удалён'); refresh(); } catch (e) { toast(e.message, true); }
-      } }, '×') : null)),
-    lessons.some(l => l.weekday === d) ? null : h('div', { class: 'empty small' }, 'нет уроков'))));
-  let form = null;
-  if (isAdmin()) {
-    form = submitting(h('form', { class: 'inline-form' },
-      field('День', select('weekday', [1, 2, 3, 4, 5, 6, 7].map(d => [d, WEEKDAYS_FULL[d]]))),
-      field('Начало', input('start_time', { type: 'time', required: true, value: '08:00' })),
-      field('Конец', input('end_time', { type: 'time', required: true, value: '08:45' })),
-      field('Предмет', input('subject', { required: true, maxlength: 80, placeholder: 'Математика' })),
-      field('Учитель', input('teacher', { maxlength: 120, placeholder: 'Иванова А.' })),
-      field('Камера кабинета', select('camera_id', [['', '— без камеры —'], ...cams.map(c => [c.id, `${c.name} (${c.room})`])])),
-      h('button', { class: 'btn primary', type: 'submit' }, '+ Добавить урок')), async data => {
-      await api(sPath('/lessons'), 'POST', { ...data, class_id: classId, weekday: Number(data.weekday), camera_id: data.camera_id ? Number(data.camera_id) : null });
-      toast('Урок добавлен'); refresh();
-    });
-  }
-  return h('div', {}, heading('SCHEDULE', 'Расписание', 'Камера кабинета нужна, чтобы AI отмечал присутствие на конкретном уроке.',
-    classPicker(classes, classId, id => { state.cache.classId = id; refresh(); })),
-  form ? panel('Новый урок', form) : null, panel(null, week));
+/* ------------------------------------------------------------------ проверка */
+const decide = (id, decision, text, cls = 'o') => btn(text, run(async () => { await api(path('/reviews/' + id), 'POST', { decision }); closeDialog(); await again(); }), cls);
+pages.review = async () => {
+  const { reviews } = await api(path('/reviews'));
+  return h('div', {}, h('div', { class: 'top' }, h('div', {}, h('h1', {}, 'Проверка'), h('p', {}, 'Камера не уверена, кто это. Сравните два фото и решите. Остальных она отмечает сама.'))),
+    reviews.length ? h('div', { class: 'rv' }, reviews.map(e => h('article', {}, h('div', { class: 'two' },
+      h('figure', {}, avatar(e.full_name, photo(e.photo_id)), h('figcaption', {}, 'Из карточки')), h('figure', {}, e.has_snap ? h('img', { src: snap(e.id), alt: 'Фото прохода', loading: 'lazy' }) : h('div', { class: 'im' }, 'Фото нет'), h('figcaption', {}, 'С камеры'))),
+    h('b', { 'data-raw': true }, e.full_name), h('small', {}, `${ru(e.local_day)}, ${hm(e.occurred_at)}`), h('small', { 'data-raw': true }, e.camera_name), e.liveness !== null && e.liveness < .5 ? h('div', { class: 'nt warn' }, 'Похоже на фото или экран телефона') : null,
+    h('div', { class: 'bt' }, decide(e.id, 'confirm', 'Да, это он', 'p'), decide(e.id, 'reject', 'Нет, не он')))))
+      : h('div', { class: 'none' }, h('b', {}, 'Всё проверено'), 'Если камера засомневается, случай появится здесь.'));
 };
 
-pages.students = async () => {
-  const classes = await classesList();
-  const classId = classes.some(c => c.id === state.cache.classId) ? state.cache.classId : (classes[0] || {}).id;
-  state.cache.classId = classId;
-  const { students } = classId ? await api(sPath('/students?class_id=' + classId)) : { students: [] };
-  const classItems = classes.map(c => h('div', { class: 'person-item' + (c.id === classId ? ' selected' : '') },
-    h('button', { class: 'plain', type: 'button', onclick: () => { state.cache.classId = c.id; refresh(); } }, h('strong', {}, c.name), h('small', {}, ` ${c.students} уч.`)),
-    isAdmin() ? h('button', { class: 'mini-btn', type: 'button', onclick: async () => {
-      if (!await confirmDialog(`Удалить класс ${c.name}?`)) return;
-      try { await api(sPath('/classes/' + c.id), 'DELETE'); toast('Класс удалён'); refresh(); } catch (e) { toast(e.message, true); }
-    } }, 'Удалить') : null));
-  const classForm = isAdmin() ? submitting(h('form', { class: 'row-form' }, input('name', { required: true, maxlength: 40, placeholder: '5-А' }),
-    h('button', { class: 'btn primary', type: 'submit' }, '+ Класс')), async (data, f) => { await api(sPath('/classes'), 'POST', data); f.reset(); toast('Класс создан'); refresh(); }) : null;
-
-  const rows = students.map(s => h('tr', {},
-    h('td', {}, h('strong', {}, s.full_name), h('div', { class: 'device-meta' }, s.code)),
-    h('td', {}, h('div', { class: 'thumbs' }, s.photos.map(p => h('div', { class: 'thumb' },
-      h('img', { src: photoUrl(p.id), alt: 'фото', loading: 'lazy' }), tag(...PHOTO_STATUS[p.face_status] || [p.face_status, 'dim']),
-      isAdmin() ? h('button', { class: 'x-btn', type: 'button', title: 'Удалить фото', onclick: async () => {
-        if (!await confirmDialog('Удалить это фото?')) return;
-        try { await api(sPath('/photos/' + p.id), 'DELETE'); toast('Фото удалено'); refresh(); } catch (e) { toast(e.message, true); }
-      } }, '×') : null)),
-    isAdmin() && s.photos.length < 5 ? uploadButton(s) : null)),
-    h('td', {}, s.ai_ready ? tag('Готов', 'good') : s.photos.some(p => p.face_status === 'unchecked') ? tag('Ждёт проверки AI', 'dim') : tag('Нужны фото', 'bad')),
-    isAdmin() ? h('td', { class: 'actions' }, h('button', { class: 'mini-btn', type: 'button', onclick: async () => {
-      if (!await confirmDialog(`Удалить ${s.full_name}? Будут удалены все фото и события ученика.`)) return;
-      try { await api(sPath('/students/' + s.id), 'DELETE'); toast('Ученик и его данные удалены'); refresh(); } catch (e) { toast(e.message, true); }
-    } }, 'Удалить')) : null));
-
-  const studentForm = isAdmin() && classId ? submitting(h('form', {},
-    field('Код ученика (уникален в школе)', input('code', { required: true, pattern: '[a-zA-Z0-9_.\\-]{1,50}', placeholder: 'STU-0001' })),
-    field('ФИО', input('full_name', { required: true, maxlength: 120 })),
-    field('Класс', select('class_id', classes.map(c => [c.id, c.name]))),
-    h('label', { class: 'checkbox-row' }, h('input', { type: 'checkbox', name: 'consent_confirmed', required: true }),
-      h('span', {}, 'Письменное согласие родителей / законных представителей на обработку фото получено и хранится в школе.')),
-    h('button', { class: 'btn primary', type: 'submit' }, 'Добавить ученика')), async (data, f) => {
-    data.class_id = Number(data.class_id);
-    await api(sPath('/students'), 'POST', data); f.reset(); toast('Ученик добавлен'); refresh();
-  }) : null;
-  if (studentForm) studentForm.querySelector('select').value = String(classId);
-
-  return h('div', {}, heading('DIRECTORY', 'Классы и ученики', 'Для надёжного распознавания загрузите 2–5 чётких фото лица каждого ребёнка (анфас, хороший свет, без очков от солнца).'),
-    h('div', { class: 'twocol students-layout' },
-      h('div', {}, panel('Классы', classItems.length ? classItems : empty('Классов нет'), classForm), studentForm ? panel('Новый ученик', studentForm) : null),
-      panel(classId ? `Ученики класса ${(classes.find(c => c.id === classId) || {}).name}` : 'Ученики',
-        table(['Ученик', 'Фото (до 5)', 'AI', isAdmin() ? '' : null].filter(x => x !== null), rows, 'В классе нет учеников'),
-        h('div', { class: 'note' }, 'Статус «Лицо OK» ставит AI-воркер после проверки фото. Фото хранятся на сервере школы и доступны только авторизованным сотрудникам.'))));
+/* ------------------------------------------------------------------ сотрудники */
+const FACE = { ok: 'Подходит', unchecked: 'Проверяется', no_face: 'Лица не видно', multiple_faces: 'Несколько лиц', too_small: 'Лицо мелкое', unreadable: 'Файл не открылся', demo: 'Рисунок' };
+const ready = s => (s.ai_ready ? ['Камера узнает', 'ok'] : !s.photos.length ? ['Нужно фото', 'bad'] : s.photos.some(p => p.face_status === 'unchecked') ? ['Фото проверяется', ''] : ['Фото не подошло', 'bad']);
+const mainPhoto = s => (s.photos.find(p => p.source !== 'auto') || s.photos[0])?.id;
+pages.staff = async () => {
+  const { staff } = await api(path('/staff')), list = h('div', {}), q = h('input', { type: 'search', placeholder: 'Найти сотрудника', 'aria-label': 'Найти сотрудника' });
+  let only = false; const bad = staff.filter(s => !s.ai_ready).length;
+  const draw = () => { const s = q.value.trim().toLowerCase(), rows = staff.filter(x => (!only || !x.ai_ready) && (!s || (x.full_name + x.position + x.phone).toLowerCase().includes(s)));
+    list.replaceChildren(...rows.map(x => { const [t, c] = ready(x); return h('button', { type: 'button', class: 'li', onclick: () => personDialog(x.id) }, h('div', { class: 'wh' }, avatar(x.full_name, photo(mainPhoto(x))), h('div', {}, h('b', { 'data-raw': true }, x.full_name), h('small', { 'data-raw': true }, x.position))), h('span', { 'data-raw': true }, x.phone || ''), h('span', { class: 'st ' + c }, t), icon('right')); }), rows.length ? '' : h('div', { class: 'none' }, 'Никого не нашли')); };
+  q.addEventListener('input', draw); draw();
+  const top = h('div', { class: 'top' }, h('div', {}, h('h1', {}, 'Сотрудники'), h('p', {}, staff.length ? `${staff.length} ${pl(staff.length, 'человек', 'человека', 'человек')}, камера узнает ${staff.length - bad}` : 'Кого камеры должны узнавать на входе.')), btn('Загрузить списком', importDialog), btn('Добавить', () => personDialog(null), 'p'));
+  if (!staff.length) return h('div', {}, top, h('div', { class: 'none' }, h('b', {}, 'Список пуст'), 'Проще всего загрузить файл Excel или Word. Фото из файла тоже возьмём.', h('br'), btn('Загрузить списком', importDialog, 'p')));
+  const chip = h('button', { type: 'button', class: 'chip', 'aria-pressed': 'false', onclick: () => { only = !only; chip.setAttribute('aria-pressed', only); draw(); } }, `Камера не узнает: ${bad}`);
+  return h('div', {}, top, h('div', { class: 'fl' }, q, bad ? chip : null), list);
 };
-
-function uploadButton(student) {
-  const file = h('input', { type: 'file', accept: 'image/jpeg,image/png', multiple: true, hidden: true });
-  file.addEventListener('change', async () => {
-    const files = [...file.files].slice(0, 5 - student.photos.filter(x => x.source !== 'auto').length);
-    let done = 0;
-    for (const f of files) {
-      try { await api(sPath(`/students/${student.id}/photos`), 'POST', { data_base64: await prepareImage(f) }); done++; }
-      catch (e) { toast(`${f.name}: ${e.message}`, true); }
+/* Фото с телефона весит 5-10 МБ: уменьшаем прямо в браузере. */
+async function shrink(file) {
+  let bmp; try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch { throw Error('Не удалось открыть фото. Подойдут JPG и PNG.'); }
+  const k = Math.min(1, 1400 / Math.max(bmp.width, bmp.height)), c = h('canvas', { width: Math.round(bmp.width * k), height: Math.round(bmp.height * k) });
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); return c.toDataURL('image/jpeg', .9);
+}
+const readFile = file => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(Error('Файл не прочитался')); r.readAsDataURL(file); });
+function drop(text, hint, accept, onfiles, multiple) {
+  const input = h('input', { type: 'file', accept, multiple, 'aria-label': text }), box = h('div', { class: 'drop' }, h('b', {}, text), hint ? h('small', {}, hint) : null, input);
+  input.addEventListener('change', async () => { const f = [...input.files]; input.value = ''; if (f.length) { box.style.opacity = .5; try { await onfiles(f); } catch (e) { toast(e.message, true); } box.style.opacity = ''; } });
+  box.addEventListener('dragover', () => box.classList.add('on')); for (const e of ['dragleave', 'drop']) box.addEventListener(e, () => box.classList.remove('on'));
+  return box;
+}
+async function personDialog(id) {
+  const s = id ? (await api(path('/staff'))).staff.find(x => x.id === id) : null, queue = [], pics = h('div', { class: 'fts' });
+  const send = async (pid, url) => api(path(`/staff/${pid}/photos`), 'POST', { data_base64: url });
+  const redraw = () => pics.replaceChildren(...(s ? s.photos.map(p => h('figure', {}, h('img', { src: photo(p.id), alt: 'Фото сотрудника' }), h('button', { type: 'button', 'aria-label': 'Удалить фото', onclick: run(async () => { await api(path('/photos/' + p.id), 'DELETE'); personDialog(id); route(true); }) }, icon('x')), h('figcaption', {}, p.source === 'auto' ? 'С камеры' : FACE[p.face_status])))
+    : queue.map((u, i) => h('figure', {}, h('img', { src: u, alt: 'Новое фото' }), h('button', { type: 'button', 'aria-label': 'Удалить фото', onclick: () => { queue.splice(i, 1); redraw(); } }, icon('x'))))),
+  (s ? s.photos.filter(p => p.source !== 'auto').length : queue.length) < 5 ? drop('+ Фото', null, 'image/*', async files => { for (const f of files.slice(0, 5)) { const u = await shrink(f); if (s) await send(id, u); else if (queue.length < 5) queue.push(u); } if (s) { toast('Фото добавлено'); personDialog(id); route(true); } else redraw(); }, true) : '');
+  redraw();
+  const f = form('fs', async d => {
+    if (s) { await api(path('/staff/' + id), 'PUT', { full_name: d.full_name, position: d.position, phone: d.phone }); toast('Сохранено'); } else {
+      if (!d.ok) throw Error('Отметьте, что согласие сотрудника получено');
+      const r = await api(path('/staff'), 'POST', { full_name: d.full_name, position: d.position, phone: d.phone, consent_confirmed: true });
+      for (const u of queue) await send(r.id, u);
+      toast('Сотрудник добавлен');
     }
-    if (done) { toast(`Загружено фото: ${done}`); refresh(); }
-  });
-  return h('button', { class: 'thumb add', type: 'button', title: 'Загрузить фото', onclick: () => file.click() }, '+', file);
+    closeDialog(); await again();
+  }, h('div', { class: 'w2' }, h('span', { class: 'lb' }, 'Фото'), pics, h('small', {}, '2–3 фото лица при хорошем свете: прямо и чуть сбоку.')),
+  field('Фамилия и имя', h('input', { name: 'full_name', required: true, maxlength: 120, value: s?.full_name || '' }), null, true), field('Должность', h('input', { name: 'position', maxlength: 80, value: s?.position || '' })),
+  field('Телефон', h('input', { name: 'phone', type: 'tel', maxlength: 20, placeholder: '+998 90 123 45 67', value: s?.phone || '' }), 'По нему сотрудник подключит Telegram'),
+  s ? null : h('label', { class: 'ck w2' }, h('input', { type: 'checkbox', name: 'ok' }), h('span', {}, 'Сотрудник письменно согласился на обработку фото')),
+  submit(s ? 'Сохранить' : 'Добавить', s ? btn('Приход и уход', () => { closeDialog(); go(`person/${id}/${S.today}`); }) : null, s && S.bot && !s.telegram ? btn('Ссылка на Telegram', async () => { try { const r = await api(path(`/staff/${id}/telegram-link`), 'POST', {}); dialog('Личная ссылка', inviteBox(r.url, 'Отправьте её сотруднику. Он нажмёт «Старт» и будет получать сообщения.')); } catch (e) { toast(e.message, true); } }) : null, s ? h('span', { class: 'sp' }) : null, s ? btn('Удалить', async () => {
+    if (await ask('Удалить сотрудника?', `${s.full_name}. Удалятся его фото, проходы и отметки. Вернуть их нельзя.`, 'Удалить', true)) { try { await api(path('/staff/' + id), 'DELETE'); toast('Сотрудник удалён'); if (current()[0] === 'person') go('today'); else await again(); } catch (e) { toast(e.message, true); } }
+  }, 'd') : null));
+  dialog(s ? 'Карточка сотрудника' : 'Новый сотрудник', f);
 }
-
-async function prepareImage(f) {
-  if (!/^image\/(jpeg|png)$/.test(f.type)) throw new Error('только JPEG или PNG');
-  let blob = f;
-  try {
-    const bitmap = await createImageBitmap(f);
-    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
-    if (scale < 1 || f.size > 2.5 * 1024 * 1024) {
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(bitmap.width * scale); canvas.height = Math.round(bitmap.height * scale);
-      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.92));
-    }
-  } catch { /* use original file */ }
-  if (blob.size > 3 * 1024 * 1024) throw new Error('файл больше 3 МБ');
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(',')[1]);
-    reader.onerror = () => reject(new Error('не удалось прочитать файл'));
-    reader.readAsDataURL(blob);
-  });
+function importDialog() {
+  const box = h('div', {}, h('p', { css: { marginBottom: '16px' } }, 'Нужна колонка с ФИО. Должность, телефон и фото возьмём, если они есть в файле.'), drop('Выберите файл или перетащите сюда', 'Excel, Word или CSV, до 5 МБ', '.xlsx,.docx,.csv', async ([file]) => {
+    const body = { filename: file.name, data_base64: await readFile(file) }, r = await api(path('/import/staff'), 'POST', { ...body, dry_run: true }), errors = h('ul', { class: 'rows' }, r.errors.slice(0, 20).map(e => h('li', {}, h('small', {}, `Строка ${e.row}: `), h('small', {}, e.error))));
+    dialog('Проверьте список', form('', async d => {
+      if (!d.ok) throw Error('Отметьте, что согласия сотрудников получены');
+      const x = await api(path('/import/staff'), 'POST', { ...body, dry_run: false, consent_confirmed: true });
+      closeDialog(); toast(`Добавлено: ${x.created}, обновлено: ${x.updated}, фото: ${x.photos}`); await again();
+    }, h('div', { class: 'num' }, h('div', {}, h('b', {}, r.created), 'новых'), h('div', {}, h('b', {}, r.updated), 'обновим'), h('div', {}, h('b', {}, r.rows.filter(x => x.photo).length), 'с фото')),
+    h('ul', { class: 'rows', css: { maxHeight: '260px', overflowY: 'auto', marginBottom: '16px' } }, r.rows.map(x => h('li', {}, h('div', {}, h('b', { 'data-raw': true }, x.full_name), h('small', { 'data-raw': true }, [x.position, x.phone].filter(Boolean).join(', '))), x.photo ? h('span', { class: 'tg in' }, 'с фото') : null))),
+    r.errors.length ? h('div', { class: 'nt warn', css: { marginBottom: '16px' } }, 'Эти строки пропустим', errors) : null,
+    h('label', { class: 'ck', css: { marginBottom: '16px' } }, h('input', { type: 'checkbox', name: 'ok' }), h('span', {}, 'Сотрудники письменно согласились на обработку фото')), submit(`Загрузить: ${r.rows.length}`)));
+  }), h('p', { css: { marginTop: '14px' } }, 'Нет готового файла? ', h('a', { href: '/api/import/staff-template.csv' }, 'Скачайте образец')));
+  dialog('Загрузить списком', box);
 }
-
-pages.reviews = async () => {
-  const { reviews } = await api(sPath('/reviews'));
-  const cards = reviews.map(r => h('div', { class: 'review' },
-    r.photo_id ? h('img', { src: photoUrl(r.photo_id), alt: 'эталонное фото' }) : h('div', { class: 'initial big' }, r.full_name.slice(0, 2)),
-    h('div', { class: 'event-body' }, h('strong', {}, `${r.full_name} · ${r.class_name} `,
-      r.liveness !== null && r.liveness !== undefined && r.liveness < 0.5 ? tag('⚠ возможно фото или экран телефона', 'bad') : null),
-      h('small', {}, `${r.camera_name} (${r.room}) · ${fmtDateTime(r.occurred_at)} · уверенность ${pct(r.confidence)}${r.second_score !== null && r.second_score !== undefined ? ' · 2-я модель ' + pct(r.second_score) : ''}`)),
-    h('div', { class: 'actions' },
-      h('button', { class: 'btn primary small', type: 'button', onclick: () => decide(r.id, 'confirm') }, 'Да, это он/она'),
-      h('button', { class: 'btn secondary small', type: 'button', onclick: () => decide(r.id, 'reject') }, 'Нет'))));
-  return h('div', {}, heading('AI REVIEW', 'Проверка распознаваний', 'Камера узнала ребёнка с низкой уверенностью (плохой свет, далеко, поворот головы). Подтвердите, был ли ребёнок на уроке.'),
-    panel(`Ожидают решения: ${reviews.length}`, cards.length ? cards : empty('Очередь пуста 🎉')));
-};
-async function decide(id, decision) {
-  try { await api(sPath('/reviews/' + id), 'POST', { decision }); toast(decision === 'confirm' ? 'Подтверждено' : 'Отклонено'); refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-
-/* pages.cameras lives in cameras.js */
-
-pages.events = async () => {
-  const date = state.cache.date || state.today;
-  const { events } = await api(sPath('/events?date=' + date));
-  const rows = events.map(e => h('tr', {}, h('td', {}, fmtTime(e.occurred_at)), h('td', {}, e.camera_name),
-    h('td', {}, EVENT_NAMES[e.event_type] || e.event_type), h('td', {}, e.full_name ? `${e.full_name} (${e.class_name})` : '—'),
-    h('td', {}, e.confidence ? pct(e.confidence) : '—', e.second_score !== null && e.second_score !== undefined
-      ? h('div', { class: 'device-meta' }, '2-я модель: ' + pct(e.second_score)) : null),
-    h('td', {}, e.verified ? tag('Подтверждено', 'good') : e.review_status === 'pending' ? tag('На проверке', 'warn') : e.review_status === 'rejected' ? tag('Отклонено', 'bad') : tag('Без идентификации', 'dim'))));
-  return h('div', {}, heading('AUDIT LOG', 'События', 'Распознавания AI, проходы СКУД и движение. До 300 записей за день.', datePicker(date, d => { state.cache.date = d; refresh(); })),
-    panel(null, table(['Время', 'Камера', 'Тип', 'Ученик', 'Уверенность', 'Статус'], rows, 'Событий нет')));
-};
-
-pages.tokens = async () => {
-  const { tokens } = await api(sPath('/tokens'));
-  const rows = tokens.map(t => h('tr', {}, h('td', {}, t.name), h('td', {}, h('code', {}, t.prefix + '…')), h('td', {}, fmtDateTime(t.created_at)),
-    h('td', {}, fmtDateTime(t.last_used_at)), h('td', {}, t.revoked ? tag('Отозван', 'bad') : tag('Активен', 'good')),
-    h('td', { class: 'actions' }, t.revoked ? null : h('button', { class: 'mini-btn', type: 'button', onclick: async () => {
-      if (!await confirmDialog(`Отозвать токен «${t.name}»? Устройства с ним перестанут работать.`)) return;
-      try { await api(sPath('/tokens/' + t.id), 'DELETE'); toast('Токен отозван'); refresh(); } catch (e) { toast(e.message, true); }
-    } }, 'Отозвать'))));
-  const form = submitting(h('form', { class: 'row-form' }, input('name', { required: true, maxlength: 80, placeholder: 'AI-сервер 2 этаж' }),
-    h('button', { class: 'btn primary', type: 'submit' }, '+ Создать токен')), async (data, f) => {
-    const r = await api(sPath('/tokens'), 'POST', data); f.reset(); refresh(); secretBox('Токен устройства', [['X-Ingest-Token / ATTENDANCE_INGEST_TOKEN', r.token]]);
-  });
-  return h('div', {}, heading('DEVICES', 'Токены устройств', 'Токен даёт AI-воркеру и мостам СКУД доступ только к данным этой школы. В базе хранится лишь его хеш.'),
-    panel('Новый токен', form), panel(null, table(['Название', 'Префикс', 'Создан', 'Использован', 'Статус', ''], rows, 'Токенов нет')));
-};
-
-pages.users = async () => {
-  const { users } = await api('/api/users');
-  const rows = users.map(u => h('tr', {},
-    h('td', {}, h('strong', {}, u.full_name), h('div', { class: 'device-meta' }, u.username)),
-    h('td', {}, ROLE_NAMES[u.role]), h('td', {}, u.school_name || 'вся платформа'),
-    h('td', {}, u.active ? tag('Активен', 'good') : tag('Отключён', 'bad')), h('td', {}, fmtDateTime(u.last_login_at)),
-    h('td', { class: 'actions' }, u.id === state.me.id ? h('small', {}, 'это вы') : [
-      h('button', { class: 'mini-btn neutral', type: 'button', onclick: () => userAction(u, { reset_password: true }, `Сбросить пароль ${u.username}?`) }, 'Сброс пароля'),
-      h('button', { class: 'mini-btn neutral', type: 'button', onclick: () => userAction(u, { active: !u.active }, null) }, u.active ? 'Отключить' : 'Включить'),
-      h('button', { class: 'mini-btn', type: 'button', onclick: async () => {
-        if (!await confirmDialog(`Удалить пользователя ${u.username}?`)) return;
-        try { await api('/api/users/' + u.id, 'DELETE'); toast('Удалён'); refresh(); } catch (e) { toast(e.message, true); }
-      } }, 'Удалить')])));
-  const roleOptions = isSuper() ? [['school_admin', 'Администратор школы'], ['teacher', 'Учитель'], ['superadmin', 'Супер-админ']] : [['teacher', 'Учитель']];
-  const schoolSelect = select('school_id', state.schools.map(s => [s.id, s.name]));
-  if (state.sid) schoolSelect.value = String(state.sid);
-  const form = submitting(h('form', {},
-    field('Логин', input('username', { required: true, pattern: '[a-zA-Z0-9_.@\\-]{3,40}', autocomplete: 'off' })),
-    field('ФИО', input('full_name', { required: true, maxlength: 120 })),
-    field('Роль', select('role', roleOptions)),
-    isSuper() ? field('Школа', schoolSelect) : null,
-    h('p', { class: 'hint' }, 'Пароль будет сгенерирован и показан один раз.'),
-    h('button', { class: 'btn primary', type: 'submit' }, 'Создать пользователя')), async (data, f) => {
-    if (!isSuper()) data.school_id = state.sid;
-    data.school_id = data.role === 'superadmin' ? null : Number(data.school_id);
-    const r = await api('/api/users', 'POST', data);
-    f.reset(); refresh();
-    secretBox('Пользователь создан', [['Логин', r.user.username], ['Пароль', r.password]]);
-  });
-  return h('div', {}, heading('ACCESS', 'Пользователи', isSuper() ? 'Все пользователи платформы.' : 'Учителя вашей школы.'),
-    h('div', { class: 'twocol form-layout' }, panel(null, table(['Пользователь', 'Роль', 'Школа', 'Статус', 'Последний вход', ''], rows)), panel('Новый пользователь', form)));
-};
-async function userAction(u, payload, question) {
-  if (question && !await confirmDialog(question)) return;
-  try {
-    const r = await api('/api/users/' + u.id, 'PUT', payload);
-    if (r.password) secretBox('Новый пароль', [['Логин', u.username], ['Пароль', r.password]]); else toast('Сохранено');
-    refresh();
-  } catch (e) { toast(e.message, true); }
-}
-
-pages.audit = async () => {
-  const { audit } = await api('/api/audit' + (isSuper() && state.cache.auditAll === false ? `?school_id=${state.sid}` : ''));
-  const rows = audit.map(a => h('tr', {}, h('td', {}, fmtDateTime(a.at)), h('td', {}, a.username || '—'), h('td', {}, a.school_name || '—'),
-    h('td', {}, h('code', {}, a.action)), h('td', { class: 'wrap' }, a.detail)));
-  const toggle = isSuper() ? h('button', { class: 'btn secondary', type: 'button', onclick: () => { state.cache.auditAll = state.cache.auditAll === false; refresh(); } },
-    state.cache.auditAll === false ? 'Показать все школы' : 'Только текущая школа') : null;
-  return h('div', {}, heading('SECURITY', 'Журнал аудита', 'Входы, неудачные попытки, изменения данных. Последние 200 записей.', toggle),
-    panel(null, table(['Время', 'Пользователь', 'Школа', 'Действие', 'Детали'], rows, 'Записей нет')));
-};
-
-function profileDialog() {
-  const form = submitting(h('form', {},
-    field('Текущий пароль', input('old_password', { type: 'password', required: true, autocomplete: 'current-password' })),
-    field('Новый пароль (10+ символов)', input('new_password', { type: 'password', required: true, minlength: 10, autocomplete: 'new-password' })),
-    h('button', { class: 'btn primary', type: 'submit' }, 'Сменить пароль')), async data => {
-    await api('/api/me/password', 'POST', data); closeDialog(); toast('Пароль изменён, войдите снова'); showLogin();
-  });
-  openDialog(`${state.me.full_name} (${state.me.username})`, form);
-}
-
-/* ------------------------------------------------------------------ start */
-document.addEventListener('DOMContentLoaded', () => {
-  submitting($('login-form'), async (data, form) => {
-    $('login-error').textContent = '';
-    try {
-      const r = await api('/api/login', 'POST', { username: data.username, password: data.password });
-      state.csrf = r.csrf; form.reset(); boot();
-    } catch (e) { $('login-error').textContent = e.message; }
-  });
-  $('logout').addEventListener('click', async () => { try { await api('/api/logout', 'POST'); } catch { /* ignore */ } showLogin(); });
-  $('user-chip').addEventListener('click', profileDialog);
-  $('school-switch').addEventListener('change', e => selectSchool(Number(e.target.value)));
-  boot();
-});

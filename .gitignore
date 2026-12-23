@@ -37,3 +37,6 @@ venv/
 
 # brand asset (logo, no faces): the bot avatar and landing icon
 !web/img/bot-avatar.jpg
+
+# ---- Device key of a client (contains a token), before setup_worker.ps1 moves it to data/ ----
+cameras-school*.json

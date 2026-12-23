@@ -1,7 +1,7 @@
 """Clients, subscriptions and the superadmin's view of the platform (stdlib only).
 
 The superadmin works with BUSINESS data only: clients, plans, payments, camera/worker health and
-counts. Pupils, photos and journals of a client are reachable only through an audited support
+counts. Employees and photos of a client are reachable only through an audited support
 session (see Store.set_support), never from these functions.
 """
 from __future__ import annotations
@@ -47,8 +47,7 @@ def list_clients(store, today=None):
     with store.connect() as db:
         rows = [dict(r) for r in db.execute('''SELECT s.id,s.name,s.city,s.client_kind,s.contact_name,s.contact_phone,s.plan,
               s.paid_until,s.suspended,s.created_at,
-              (SELECT COUNT(*) FROM students st JOIN classes c ON c.id=st.class_id WHERE st.school_id=s.id AND c.kind='class') AS students,
-              (SELECT COUNT(*) FROM students st JOIN classes c ON c.id=st.class_id WHERE st.school_id=s.id AND c.kind='staff') AS staff,
+              (SELECT COUNT(*) FROM students st WHERE st.school_id=s.id) AS staff,
               (SELECT COUNT(*) FROM cameras ca WHERE ca.school_id=s.id AND ca.enabled=1) AS cameras,
               (SELECT COUNT(*) FROM cameras ca WHERE ca.school_id=s.id AND ca.enabled=1 AND ca.last_ok=1
                  AND ca.last_seen_at>=?) AS cameras_online,
@@ -132,8 +131,7 @@ def _apply(store, sid, fields):
 def create_client(store, payload, actor):
     fields = _client_fields(payload, creating=True)
     trial = require_int(payload.get('trial_days', TRIAL_DAYS), 'Пробный период (дней)', 0, 90)
-    school = store.create_school({'name': fields.pop('name'), 'city': fields.pop('city', ''),
-                                  'late_grace_min': payload.get('late_grace_min', 10)}, actor)
+    school = store.create_school({'name': fields.pop('name'), 'city': fields.pop('city', '')}, actor)
     fields.setdefault('paid_until', (_today() + timedelta(days=trial)).isoformat())
     _apply(store, school['id'], fields)
     invite = None
@@ -231,7 +229,7 @@ def health(store, bot=None, version=None):
         platform_chats = db.execute('SELECT COUNT(*) FROM tg_platform WHERE active=1').fetchone()[0]
     db_size = sum(p.stat().st_size for p in db_path.parent.glob(db_path.name + '*') if p.is_file())
     return {'uptime_seconds': int(time.time() - STARTED_AT), 'server_time': iso(now_utc()),
-            'python': sys.version.split()[0], 'db_bytes': db_size, 'photos_bytes': _dir_size(store.photo_dir),
+            'python': sys.version.split()[0], 'db_bytes': db_size, 'photos_bytes': _dir_size(store.photo_dir) + _dir_size(store.snap_dir),
             'disk_total': disk.total, 'disk_free': disk.free, 'sessions': sessions, 'events_today': events_today,
             'telegram': {'status': bot.status if bot else 'disabled', 'error': bot.last_error if bot else '',
                          'platform_chats': platform_chats},

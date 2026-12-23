@@ -200,32 +200,6 @@ class TelegramPeopleTests(unittest.TestCase):
         self.store.update_school(self.sid, {'staff_digest': False})
         self.assertEqual(self.store.tg_staff_digests(at(8, 45)), [])
 
-    def test_parents_hear_only_problems_by_default(self):
-        self.assertEqual(self.store.get_school(self.sid)['notify_mode'], 'late')
-        cid = self.store.create_class(self.sid, {'name': '5-А'})['id']
-        a = self.store.create_student(self.sid, {'code': 'A', 'full_name': 'Алиев Азиз', 'class_id': cid, 'consent_confirmed': True})['id']
-        b = self.store.create_student(self.sid, {'code': 'B', 'full_name': 'Бакирова Лола', 'class_id': cid,
-                                                 'consent_confirmed': True})['id']
-        cam = self.store.create_camera(self.sid, {'camera_key': 'room', 'name': 'Каб. 1', 'room': '1', 'kind': 'classroom'})['id']
-        day = TODAY - timedelta(days=1)
-        at = lambda h, m: datetime.combine(day, time(h, m), TZ)  # noqa: E731
-        self.store.create_lesson(self.sid, {'class_id': cid, 'weekday': day.isoweekday(), 'start_time': '10:00', 'end_time': '10:45',
-                                            'subject': 'Математика', 'camera_id': cam})
-        self.store.ingest(self.sid, {'camera_key': 'room', 'event_uid': 'e1', 'event_type': 'face_match', 'verification_method': 'ai_face',
-                                     'person_code': 'A', 'confidence': 0.7, 'observed_at': at(10, 3).isoformat()})
-        with self.store.connect() as db:
-            t = at(10, 0)
-            while t < at(10, 45):
-                db.execute('INSERT INTO camera_uptime(camera_id,minute) VALUES(?,?)', (cam, minute_key(t)))
-                t += timedelta(minutes=1)
-        for pid, chat in ((a, 111), (b, 333)):
-            code = self.store.tg_parent_codes(self.sid, [pid])[0]['tg_code']
-            self.store.tg_redeem(code, chat, 'private')
-        items = [i for i in self.store.tg_pending_notifications(at(11, 0)) if i[0] in (111, 333)]
-        self.assertEqual([(i[0], i[2]) for i in items], [(333, 'absent_first')])    # on time -> silence
-        self.store.update_school(self.sid, {'notify_mode': 'off'})
-        self.assertEqual([i for i in self.store.tg_pending_notifications(at(11, 0)) if i[0] in (111, 333)], [])
-
 
 class HttpSaasTests(unittest.TestCase):
     @classmethod
@@ -235,7 +209,6 @@ class HttpSaasTests(unittest.TestCase):
         s.create_user({'username': 'root', 'role': 'superadmin', 'password': 'test-fixture-pass-1'})
         cls.sid = s.create_school({'name': 'A'})['id']
         s.create_user({'username': 'dir_a', 'role': 'school_admin', 'school_id': cls.sid, 'password': 'DirectorPass1'})
-        s.create_user({'username': 'teach_a', 'role': 'teacher', 'school_id': cls.sid, 'password': 'TeacherPass123'})
         cls.cam = s.create_camera(cls.sid, {'camera_key': 'kpp', 'name': 'КПП', 'room': 'KPP', 'kind': 'entry'})['id']
         cls.t1 = s.create_staff(cls.sid, {'code': 'T1', 'full_name': 'Каримов Азиз', 'consent_confirmed': True})['id']
         cls.token = s.create_token(cls.sid, {'name': 'w'})['token']
@@ -316,8 +289,7 @@ class HttpSaasTests(unittest.TestCase):
         st, hd, data = self.req(f'/api/s/{self.sid}/cameras/{self.cam}/live.jpg', headers=director)
         self.assertEqual((st, data, hd['content-type']), (200, JPEG, 'image/jpeg'))
         self.assertIn('no-store', hd['cache-control'])
-        teacher = self.login('teach_a', 'TeacherPass123')
-        self.assertEqual(self.req(f'/api/s/{self.sid}/cameras/{self.cam}/live.jpg', headers=teacher)[0], 403)
+        self.assertEqual(self.req(f'/api/s/{self.sid}/cameras/{self.cam}/live.jpg')[0], 401)
 
     def test_message_to_people(self):
         director = self.login('dir_a', 'DirectorPass1')

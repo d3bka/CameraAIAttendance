@@ -1,7 +1,7 @@
-"""Multi-school attendance platform: storage and business rules (stdlib only).
+"""Multi-client staff attendance platform: storage and business rules (stdlib only).
 
-Every school-scoped method takes ``sid`` (school id) explicitly and filters by it,
-so one school can never read or modify another school's records.
+Every client-scoped method takes ``sid`` (client id; `schools` is the historical table name) explicitly and filters by it,
+so one client can never read or modify another client's records.
 """
 from __future__ import annotations
 
@@ -22,8 +22,6 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import schedule_import
-
 
 def _load_tz():
     name = os.environ.get('ATTENDANCE_TZ', 'Asia/Tashkent')
@@ -39,27 +37,27 @@ def _load_tz():
 
 TZ_NAME, TZ = _load_tz()
 
-ROLES = ('superadmin', 'school_admin', 'teacher')
-CAMERA_KINDS = ('entry', 'exit', 'classroom', 'observe')
-MARK_STATUSES = ('present', 'late', 'absent', 'excused')
+ROLES = ('superadmin', 'school_admin')
+CAMERA_KINDS = ('entry', 'exit', 'observe')
 EVENT_TYPES = ('motion', 'device_event', 'access_granted', 'access_denied', 'face_match')
 METHODS = ('none', 'card', 'device_face', 'ai_face')
 PHOTO_STATUSES = ('unchecked', 'ok', 'no_face', 'multiple_faces', 'too_small', 'unreadable', 'demo')
 MAX_PHOTOS_PER_STUDENT = 5
 MAX_AUTO_PHOTOS = 3  # camera-learned references per student (rotating)
 MAX_PHOTO_BYTES = 3 * 1024 * 1024
+MAX_SNAP_BYTES = 300 * 1024      # photo of one pass: a crop of the person, not the whole frame
+SNAP_DAYS = (7, 30, 90, 365)     # how long a client may keep photos of passes
+REPEAT_WINDOW = timedelta(minutes=5)  # the same person at the same camera again: still the same pass
 SESSION_TTL = timedelta(hours=12)
 LOCK_AFTER_FAILURES = 5
 LOCK_DURATION = timedelta(minutes=15)
 CAMERA_ONLINE_SECONDS = 180
-PRE_LESSON_MINUTES = 10
-MIN_CAMERA_COVERAGE = 0.6
 AGGREGATE_PENDING_HITS = 2
 SECOND_MODEL_ACCEPT = 0.40  # second-opinion model (ArcFace) agrees -> accept
 SECOND_MODEL_REJECT = 0.20  # second-opinion model disagrees -> drop the match
 LIVENESS_SUSPECT = 0.5      # anti-spoofing: below this the sighting goes to a human (possible photo/screen)
-ENTRY_WINDOW_BEFORE = timedelta(minutes=90)
-ENTRY_WINDOW_AFTER = timedelta(minutes=30)
+WATCH_BEFORE = timedelta(hours=2)   # gate cameras start this long before the working day
+WATCH_AFTER = timedelta(hours=4)    # and keep watching after it: people who stay late must still get their exit time
 STAFF_CLASS_NAME = 'Сотрудники'  # hidden service group: staff live next to students so the AI pipeline is shared
 STAFF_STATUSES = ('present', 'late', 'absent', 'excused')
 WORKDAYS_RE = re.compile(r'^[1-7](,[1-7]){0,6}$')
@@ -72,14 +70,11 @@ LOGIN_FAILED = 'Неверный логин или пароль (после 5 о
 INVITE_TTL = timedelta(hours=72)
 PHONE_RE = re.compile(r'^\+?[0-9 ()\-]{7,20}$')
 EMAIL_RE = re.compile(r'^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,20}$')
-TG_PARENT_TTL = timedelta(days=30)
-TG_NOTIFY_WINDOW = timedelta(hours=3)
 TG_SELF_TTL = timedelta(days=30)
 TRIAL_DAYS = 14             # a new client works for free this long
 GRACE_DAYS = 5              # after the paid period: full service with a red banner, then read-only
 SUPPORT_TTL = timedelta(hours=2)
 CLIENT_KINDS = ('school', 'company')
-NOTIFY_MODES = ('all', 'late', 'off')  # parent messages: every arrival / only late+absent / none
 LIVE_TTL = timedelta(seconds=25)       # a live view lasts this long after the viewer's last keep-alive
 LIVE_FRAME_TTL = timedelta(seconds=10)
 MAX_LIVE_FRAME = 1024 * 1024
@@ -313,14 +308,12 @@ TG_CODES_DDL = '''CREATE TABLE IF NOT EXISTS tg_codes (
     uses_left INTEGER NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL
 )'''
 
+# `students` is the historical name of the people table: since the staff-only version it holds employees,
+# all of them in one hidden `classes` row of kind 'staff'.
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS schools (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, city TEXT NOT NULL DEFAULT '',
-    late_grace_min INTEGER NOT NULL DEFAULT 10,
-    auto_absent INTEGER NOT NULL DEFAULT 1,
     auto_learn INTEGER NOT NULL DEFAULT 1,
-    ai_summaries INTEGER NOT NULL DEFAULT 1,
-    summary_time TEXT NOT NULL DEFAULT '15:00',
     face_auto_threshold REAL NOT NULL DEFAULT 0.45,
     face_review_threshold REAL NOT NULL DEFAULT 0.363,
     staff_start TEXT NOT NULL DEFAULT '08:00',
@@ -333,9 +326,9 @@ CREATE TABLE IF NOT EXISTS schools (
     suspended INTEGER NOT NULL DEFAULT 0,
     contact_name TEXT NOT NULL DEFAULT '',
     contact_phone TEXT NOT NULL DEFAULT '',
-    notify_mode TEXT NOT NULL DEFAULT 'late',
     staff_digest INTEGER NOT NULL DEFAULT 1,
-    bells TEXT NOT NULL DEFAULT '',
+    break_min INTEGER NOT NULL DEFAULT 3,
+    snap_days INTEGER NOT NULL DEFAULT 30,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS payments (
@@ -402,14 +395,6 @@ CREATE TABLE IF NOT EXISTS camera_uptime (
     camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
     minute TEXT NOT NULL, PRIMARY KEY (camera_id, minute)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS lessons (
-    id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
-    class_id INTEGER NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
-    weekday INTEGER NOT NULL CHECK (weekday BETWEEN 1 AND 7),
-    start_time TEXT NOT NULL, end_time TEXT NOT NULL, subject TEXT NOT NULL,
-    teacher TEXT NOT NULL DEFAULT '',
-    camera_id INTEGER REFERENCES cameras(id) ON DELETE SET NULL, created_at TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
     event_uid TEXT NOT NULL,
@@ -420,16 +405,9 @@ CREATE TABLE IF NOT EXISTS events (
     liveness REAL,
     review_status TEXT NOT NULL DEFAULT 'none', verified INTEGER NOT NULL DEFAULT 0,
     reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    snap TEXT NOT NULL DEFAULT '',
     occurred_at TEXT NOT NULL, local_day TEXT NOT NULL, created_at TEXT NOT NULL,
     UNIQUE (school_id, event_uid)
-);
-CREATE TABLE IF NOT EXISTS marks (
-    id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
-    student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
-    lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
-    day TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('present','late','absent','excused')),
-    note TEXT NOT NULL DEFAULT '', set_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    set_at TEXT NOT NULL, UNIQUE (student_id, lesson_id, day)
 );
 CREATE TABLE IF NOT EXISTS api_tokens (
     id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
@@ -454,10 +432,6 @@ CREATE TABLE IF NOT EXISTS applications (
     ip TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, decided_at TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS summaries (
-    school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE, day TEXT NOT NULL,
-    text TEXT NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (school_id, day)
-);
 ''' + TG_CODES_DDL + ''';
 CREATE TABLE IF NOT EXISTS tg_links (
     id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, chat_type TEXT NOT NULL,
@@ -488,7 +462,6 @@ CREATE INDEX IF NOT EXISTS idx_events_school_day ON events(school_id, local_day,
 CREATE INDEX IF NOT EXISTS idx_events_student_day ON events(student_id, local_day);
 CREATE INDEX IF NOT EXISTS idx_events_review ON events(school_id, review_status);
 CREATE INDEX IF NOT EXISTS idx_students_class ON students(school_id, class_id);
-CREATE INDEX IF NOT EXISTS idx_lessons_class ON lessons(school_id, class_id, weekday);
 CREATE INDEX IF NOT EXISTS idx_photos_student ON photos(student_id);
 CREATE INDEX IF NOT EXISTS idx_audit_school ON audit(school_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
@@ -503,9 +476,10 @@ class Store:
     def __init__(self, path, photo_dir=None):
         self.path = str(path)
         self.photo_dir = Path(photo_dir) if photo_dir else Path(path).resolve().parent / 'photos'
+        self.snap_dir = self.photo_dir.parent / 'snaps'
         self._dummy_hash = hash_password(secrets.token_urlsafe(16))
         self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=8)
-        # camera check snapshots live only in memory, for minutes (frames from cameras are never written to disk)
+        # camera check snapshots live only in memory, for minutes; only crops of recognised employees reach the disk
         self._snap_lock = threading.Lock()
         self._snap_requests: dict = {}
         self._snapshots: dict = {}
@@ -558,14 +532,8 @@ class Store:
             db.executescript(SCHEMA)
             # lightweight migrations for databases created by earlier versions
             school_cols = {r['name'] for r in db.execute('PRAGMA table_info(schools)')}
-            if 'auto_absent' not in school_cols:
-                db.execute('ALTER TABLE schools ADD COLUMN auto_absent INTEGER NOT NULL DEFAULT 1')
             if 'auto_learn' not in school_cols:
                 db.execute('ALTER TABLE schools ADD COLUMN auto_learn INTEGER NOT NULL DEFAULT 1')
-            if 'ai_summaries' not in school_cols:
-                db.execute('ALTER TABLE schools ADD COLUMN ai_summaries INTEGER NOT NULL DEFAULT 1')
-            if 'summary_time' not in school_cols:
-                db.execute("ALTER TABLE schools ADD COLUMN summary_time TEXT NOT NULL DEFAULT '15:00'")
             for col, ddl in (('staff_start', "TEXT NOT NULL DEFAULT '08:00'"), ('staff_end', "TEXT NOT NULL DEFAULT '17:00'"),
                              ('staff_grace_min', 'INTEGER NOT NULL DEFAULT 10'),
                              ('staff_workdays', "TEXT NOT NULL DEFAULT '1,2,3,4,5,6'")):
@@ -599,13 +567,16 @@ class Store:
                 for col, ddl in (('client_kind', "TEXT NOT NULL DEFAULT 'school'"), ('plan', "TEXT NOT NULL DEFAULT 'trial'"),
                                  ('paid_until', 'TEXT'), ('suspended', 'INTEGER NOT NULL DEFAULT 0'),
                                  ('contact_name', "TEXT NOT NULL DEFAULT ''"), ('contact_phone', "TEXT NOT NULL DEFAULT ''"),
-                                 ('notify_mode', "TEXT NOT NULL DEFAULT 'late'"), ('staff_digest', 'INTEGER NOT NULL DEFAULT 1')):
+                                 ('staff_digest', 'INTEGER NOT NULL DEFAULT 1')):
                     db.execute(f'ALTER TABLE schools ADD COLUMN {col} {ddl}')
                 # clients that existed before billing get a trial period instead of being blocked on upgrade
                 db.execute('UPDATE schools SET paid_until=? WHERE paid_until IS NULL',
                            ((datetime.now(TZ).date() + timedelta(days=TRIAL_DAYS)).isoformat(),))
-            if 'bells' not in school_cols:
-                db.execute("ALTER TABLE schools ADD COLUMN bells TEXT NOT NULL DEFAULT ''")
+            for col, ddl in (('break_min', 'INTEGER NOT NULL DEFAULT 3'), ('snap_days', 'INTEGER NOT NULL DEFAULT 30')):
+                if col not in school_cols:
+                    db.execute(f'ALTER TABLE schools ADD COLUMN {col} {ddl}')
+            if 'snap' not in event_cols:
+                db.execute("ALTER TABLE events ADD COLUMN snap TEXT NOT NULL DEFAULT ''")
             if 'phone' not in {r['name'] for r in db.execute('PRAGMA table_info(students)')}:
                 db.execute("ALTER TABLE students ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
             if 'support_school_id' not in {r['name'] for r in db.execute('PRAGMA table_info(sessions)')}:
@@ -624,6 +595,48 @@ class Store:
                 db.execute('INSERT OR IGNORE INTO tg_platform(chat_id,user_id,lang,created_at) VALUES(?,?,?,?)',
                            (r['chat_id'], r['user_id'], r['lang'], iso(now_utc())))
             db.execute("UPDATE tg_links SET active=0 WHERE kind='staff' AND user_id IN (SELECT id FROM users WHERE role='superadmin')")
+        self._drop_pupils()
+
+    def _drop_pupils(self):
+        """One-time upgrade to the staff-only version: pupils, classes, lessons and parents' chats are removed for good.
+        First a full copy of the database and the pupils' photo files goes to data/backup-before-staff-only-<time>/."""
+        with self.connect() as db:
+            old = {r['name'] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                                 "AND name IN ('lessons','marks','summaries')")}
+            if not old:
+                return
+            files = db.execute("SELECT p.school_id, p.file_name FROM photos p JOIN students s ON s.id=p.student_id "
+                               "JOIN classes c ON c.id=s.class_id WHERE c.kind='class'").fetchall()
+            pupils = db.execute("SELECT COUNT(*) FROM students s JOIN classes c ON c.id=s.class_id WHERE c.kind='class'").fetchone()[0]
+        backup = Path(self.path).resolve().parent / f"backup-before-staff-only-{datetime.now(TZ):%Y%m%d-%H%M%S}"
+        backup.mkdir(parents=True, exist_ok=True)
+        source, target = self._open(), sqlite3.connect(backup / Path(self.path).name)
+        try:
+            source.backup(target)  # raises on failure: then nothing below runs and no data is lost
+        finally:
+            target.close()
+            source.close()
+        with self.connect() as db:
+            for table in ('marks', 'lessons', 'summaries'):
+                db.execute(f'DROP TABLE IF EXISTS {table}')
+            db.execute("DELETE FROM tg_links WHERE kind='parent'")
+            db.execute("DELETE FROM tg_codes WHERE kind='parent'")
+            db.execute("DELETE FROM students WHERE class_id IN (SELECT id FROM classes WHERE kind='class')")
+            db.execute("DELETE FROM classes WHERE kind='class'")
+            # teachers' logins only opened the pupils' journal; employees themselves stay in the staff list
+            db.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE role='teacher')")
+            db.execute("DELETE FROM invites WHERE role='teacher' OR user_id IN (SELECT id FROM users WHERE role='teacher')")
+            db.execute("DELETE FROM users WHERE role='teacher'")
+            db.execute("UPDATE cameras SET kind='observe' WHERE kind='classroom'")
+            self._audit(db, None, None, 'maintenance.staff_only', f'удалено учеников: {pupils}, копия: {backup.name}')
+        for f in files:
+            try:
+                path = self._photo_path(f['school_id'], f['file_name'])
+                dest = backup / 'photos' / str(f['school_id'])
+                dest.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(path), str(dest / path.name))
+            except (OSError, NotFound):
+                pass
 
     # ------------------------------------------------------------------ audit
     def _audit(self, db, actor, school_id, action, detail=''):
@@ -645,7 +658,7 @@ class Store:
     def _school(self, db, sid):
         row = db.execute('SELECT * FROM schools WHERE id=?', (sid,)).fetchone()
         if row is None:
-            raise NotFound('Школа не найдена')
+            raise NotFound('Организация не найдена')
         return dict(row)
 
     def get_school(self, sid):
@@ -653,97 +666,78 @@ class Store:
             return self._school(db, sid)
 
     def list_schools(self, only_id=None):
-        day = local_today()
         query = '''SELECT s.*,
-            (SELECT COUNT(*) FROM classes c WHERE c.school_id=s.id AND c.kind='class') AS classes,
-            (SELECT COUNT(*) FROM students st JOIN classes c ON c.id=st.class_id WHERE st.school_id=s.id AND c.kind='class') AS students,
-            (SELECT COUNT(*) FROM students st JOIN classes c ON c.id=st.class_id WHERE st.school_id=s.id AND c.kind='staff') AS staff,
+            (SELECT COUNT(*) FROM students st WHERE st.school_id=s.id) AS staff,
             (SELECT COUNT(*) FROM cameras ca WHERE ca.school_id=s.id) AS cameras,
-            (SELECT COUNT(*) FROM users u WHERE u.school_id=s.id) AS users,
-            (SELECT COUNT(DISTINCT e.student_id) FROM events e JOIN students st ON st.id=e.student_id
-               JOIN classes c ON c.id=st.class_id WHERE e.school_id=s.id AND e.local_day=? AND e.verified=1
-               AND c.kind='class') AS seen_today
+            (SELECT COUNT(*) FROM users u WHERE u.school_id=s.id) AS users
             FROM schools s'''
         with self.connect() as db:
             if only_id is None:
-                rows = db.execute(query + ' ORDER BY s.name', (day,))
+                rows = db.execute(query + ' ORDER BY s.name')
             else:
-                rows = db.execute(query + ' WHERE s.id=?', (day, only_id))
+                rows = db.execute(query + ' WHERE s.id=?', (only_id,))
             return [dict(r) for r in rows]
 
-    def _school_fields(self, payload, current=None):
-        cur = current or {'late_grace_min': 10, 'face_auto_threshold': 0.45, 'face_review_threshold': 0.363, 'city': '',
-                          'auto_absent': 1, 'auto_learn': 1}
-        name = require_text(payload['name'], 'Название', 120) if 'name' in payload else cur.get('name')
-        if name is None:
-            raise InputError('Название обязательно')
-        city = require_text(payload.get('city', cur['city']), 'Город', 80, allow_empty=True)
-        grace = require_int(payload.get('late_grace_min', cur['late_grace_min']), 'Опоздание (мин)', 0, 60)
-        auto = require_float(payload.get('face_auto_threshold', cur['face_auto_threshold']), 'Порог авто-отметки', 0.30, 0.95)
-        review = require_float(payload.get('face_review_threshold', cur['face_review_threshold']), 'Порог проверки', 0.20, 0.95)
-        if review > auto:
-            raise InputError('Порог проверки должен быть не выше порога авто-отметки')
-        auto_absent = payload.get('auto_absent', cur['auto_absent'])
-        if auto_absent not in (True, False, 0, 1):
-            raise InputError('auto_absent: true или false')
-        auto_learn = payload.get('auto_learn', cur.get('auto_learn', 1))
-        if auto_learn not in (True, False, 0, 1):
-            raise InputError('auto_learn: true или false')
-        return name, city, grace, auto, review, int(auto_absent), int(auto_learn)
-
     def create_school(self, payload, actor=None):
-        name, city, grace, auto, review, auto_absent, auto_learn = self._school_fields(payload)
+        name = require_text(payload.get('name'), 'Название', 120)
+        city = require_text(payload.get('city', ''), 'Город', 80, allow_empty=True)
         with self.connect() as db:
             try:
-                cur = db.execute('INSERT INTO schools(name,city,late_grace_min,auto_absent,auto_learn,face_auto_threshold,'
-                                 'face_review_threshold,paid_until,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                                 (name, city, grace, auto_absent, auto_learn, auto, review,
-                                  (datetime.now(TZ).date() + timedelta(days=TRIAL_DAYS)).isoformat(), iso(now_utc())))
+                cur = db.execute('INSERT INTO schools(name,city,paid_until,created_at) VALUES(?,?,?,?)',
+                                 (name, city, (datetime.now(TZ).date() + timedelta(days=TRIAL_DAYS)).isoformat(), iso(now_utc())))
             except sqlite3.IntegrityError:
-                raise InputError('Школа с таким названием уже существует') from None
+                raise InputError('Организация с таким названием уже существует') from None
             sid = cur.lastrowid
             self._audit(db, actor, sid, 'school.create', name)
             return self._school(db, sid)
 
     def update_school(self, sid, payload, actor=None):
+        """The client's own settings. Plan, paid_until and suspension are NOT editable here (superadmin only)."""
+        out = {}
         with self.connect() as db:
-            current = self._school(db, sid)
-            name, city, grace, auto, review, auto_absent, auto_learn = self._school_fields(payload, current)
-            try:
-                db.execute('UPDATE schools SET name=?,city=?,late_grace_min=?,auto_absent=?,auto_learn=?,face_auto_threshold=?,'
-                           'face_review_threshold=? WHERE id=?', (name, city, grace, auto_absent, auto_learn, auto, review, sid))
-            except sqlite3.IntegrityError:
-                raise InputError('Школа с таким названием уже существует') from None
-            if 'summary_time' in payload:
-                db.execute('UPDATE schools SET summary_time=? WHERE id=?', (require_hhmm(payload['summary_time'], 'Время сводки'), sid))
-            if 'ai_summaries' in payload:
-                if payload['ai_summaries'] not in (True, False, 0, 1):
-                    raise InputError('ai_summaries: true или false')
-                db.execute('UPDATE schools SET ai_summaries=? WHERE id=?', (int(payload['ai_summaries']), sid))
-            # notification policy is the client's own choice; plan/paid_until/suspension are NOT editable here (superadmin only)
-            if 'notify_mode' in payload:
-                if payload['notify_mode'] not in NOTIFY_MODES:
-                    raise InputError('notify_mode: all, late или off')
-                db.execute('UPDATE schools SET notify_mode=? WHERE id=?', (payload['notify_mode'], sid))
-            if 'staff_digest' in payload:
-                if payload['staff_digest'] not in (True, False, 0, 1):
-                    raise InputError('staff_digest: true или false')
-                db.execute('UPDATE schools SET staff_digest=? WHERE id=?', (int(payload['staff_digest']), sid))
-            if any(k in payload for k in ('staff_start', 'staff_end', 'staff_grace_min', 'staff_workdays')):
-                start = require_hhmm(payload.get('staff_start', current['staff_start']), 'Начало рабочего дня')
-                end = require_hhmm(payload.get('staff_end', current['staff_end']), 'Конец рабочего дня')
+            cur = self._school(db, sid)
+            if 'name' in payload:
+                out['name'] = require_text(payload['name'], 'Название', 120)
+            if 'city' in payload:
+                out['city'] = require_text(payload['city'], 'Город', 80, allow_empty=True)
+            if 'face_auto_threshold' in payload or 'face_review_threshold' in payload:
+                auto = require_float(payload.get('face_auto_threshold', cur['face_auto_threshold']), 'Порог авто-отметки', 0.30, 0.95)
+                review = require_float(payload.get('face_review_threshold', cur['face_review_threshold']), 'Порог проверки', 0.20, 0.95)
+                if review > auto:
+                    raise InputError('Порог проверки должен быть не выше порога авто-отметки')
+                out.update(face_auto_threshold=auto, face_review_threshold=review)
+            for key in ('auto_learn', 'staff_digest'):
+                if key in payload:
+                    if payload[key] not in (True, False, 0, 1):
+                        raise InputError(f'{key}: true или false')
+                    out[key] = int(payload[key])
+            if 'snap_days' in payload:
+                out['snap_days'] = require_int(payload['snap_days'], 'Срок хранения фото', 1, 365)
+                if out['snap_days'] not in SNAP_DAYS:
+                    raise InputError('Срок хранения фото: 7, 30, 90 или 365 дней')
+            if 'break_min' in payload:
+                out['break_min'] = require_int(payload['break_min'], 'Короткий выход (мин)', 0, 60)
+            if 'staff_grace_min' in payload:
+                out['staff_grace_min'] = require_int(payload['staff_grace_min'], 'Опоздание (мин)', 0, 120)
+            if 'staff_start' in payload or 'staff_end' in payload:
+                start = require_hhmm(payload.get('staff_start', cur['staff_start']), 'Начало рабочего дня')
+                end = require_hhmm(payload.get('staff_end', cur['staff_end']), 'Конец рабочего дня')
                 if end <= start:
                     raise InputError('Конец рабочего дня должен быть позже начала')
-                staff_grace = require_int(payload.get('staff_grace_min', current['staff_grace_min']), 'Опоздание сотрудников (мин)', 0, 120)
-                days = payload.get('staff_workdays', current['staff_workdays'])
+                out.update(staff_start=start, staff_end=end)
+            if 'staff_workdays' in payload:
+                days = payload['staff_workdays']
                 if isinstance(days, list):
                     days = ','.join(str(require_int(x, 'День', 1, 7)) for x in days)
                 if not isinstance(days, str) or not WORKDAYS_RE.fullmatch(days):
-                    raise InputError('Рабочие дни: числа 1-7 через запятую (1 = понедельник)')
-                days = ','.join(str(x) for x in sorted({int(x) for x in days.split(',')}))
-                db.execute('UPDATE schools SET staff_start=?,staff_end=?,staff_grace_min=?,staff_workdays=? WHERE id=?',
-                           (start, end, staff_grace, days, sid))
-            self._audit(db, actor, sid, 'school.update', f'grace={grace} auto={auto} review={review} auto_absent={auto_absent}')
+                    raise InputError('Выберите хотя бы один рабочий день')
+                out['staff_workdays'] = ','.join(str(x) for x in sorted({int(x) for x in days.split(',')}))
+            if out:
+                try:
+                    db.execute(f"UPDATE schools SET {', '.join(k + '=?' for k in out)} WHERE id=?", (*out.values(), sid))
+                except sqlite3.IntegrityError:
+                    raise InputError('Организация с таким названием уже существует') from None
+                self._audit(db, actor, sid, 'school.update', ', '.join(f'{k}={v}' for k, v in out.items()))
             return self._school(db, sid)
 
     def delete_school(self, sid, actor=None):
@@ -752,6 +746,7 @@ class Store:
             db.execute('DELETE FROM schools WHERE id=?', (sid,))
             self._audit(db, actor, None, 'school.delete', f"{school['name']} (id={sid})")
         shutil.rmtree(self.photo_dir / str(int(sid)), ignore_errors=True)
+        shutil.rmtree(self.snap_dir / str(int(sid)), ignore_errors=True)
         return {'deleted': True}
 
     # ------------------------------------------------------------------ users & auth
@@ -792,8 +787,8 @@ class Store:
         else:
             school_id = require_int(school_id, 'Школа', 1, 2**31)
         if actor is not None and actor.get('role') != 'superadmin':
-            if actor.get('role') != 'school_admin' or role != 'teacher' or school_id != actor.get('school_id'):
-                raise Forbidden('Администратор школы может создавать только учителей своей школы')
+            if actor.get('role') != 'school_admin' or role != 'school_admin' or school_id != actor.get('school_id'):
+                raise Forbidden('Можно добавлять только администраторов своей организации')
         generated = None
         password = payload.get('password')
         if password in (None, ''):
@@ -816,7 +811,7 @@ class Store:
         if row is None:
             raise NotFound('Пользователь не найден')
         if actor.get('role') != 'superadmin':
-            if not (actor.get('role') == 'school_admin' and row['role'] == 'teacher' and row['school_id'] == actor.get('school_id')):
+            if not (actor.get('role') == 'school_admin' and row['role'] == 'school_admin' and row['school_id'] == actor.get('school_id')):
                 raise NotFound('Пользователь не найден')
         return row
 
@@ -1002,117 +997,25 @@ class Store:
                 db.execute('UPDATE api_tokens SET last_used_at=? WHERE id=?', (iso(now), row['id']))
             return row['school_id']
 
-    # ------------------------------------------------------------------ classes
-    def list_classes(self, sid):
-        with self.connect() as db:
-            return [dict(r) for r in db.execute(
-                'SELECT c.id,c.name,(SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students '
-                "FROM classes c WHERE c.school_id=? AND c.kind='class' ORDER BY c.name", (sid,))]
-
-    def _class(self, db, sid, cid):
-        """A real school class (the hidden staff group is never a valid target for students or lessons)."""
-        row = db.execute("SELECT * FROM classes WHERE id=? AND school_id=? AND kind='class'", (cid, sid)).fetchone()
-        if row is None:
-            raise NotFound('Класс не найден')
-        return dict(row)
-
-    def create_class(self, sid, payload, actor=None):
-        name = require_text(payload.get('name'), 'Название класса', 40)
-        with self.connect() as db:
-            self._school(db, sid)
-            try:
-                cur = db.execute('INSERT INTO classes(school_id,name,created_at) VALUES(?,?,?)', (sid, name, iso(now_utc())))
-            except sqlite3.IntegrityError:
-                raise InputError('Такой класс уже существует') from None
-            self._audit(db, actor, sid, 'class.create', name)
-            return {'id': cur.lastrowid, 'name': name}
-
-    def delete_class(self, sid, cid, actor=None):
-        with self.connect() as db:
-            cls = self._class(db, sid, cid)
-            if db.execute('SELECT COUNT(*) FROM students WHERE class_id=?', (cid,)).fetchone()[0]:
-                raise InputError('Сначала переведите или удалите учеников этого класса')
-            db.execute('DELETE FROM classes WHERE id=?', (cid,))
-            self._audit(db, actor, sid, 'class.delete', cls['name'])
-        return {'deleted': True}
-
     # ------------------------------------------------------------------ students & photos
-    def list_students(self, sid, class_id=None):
-        with self.connect() as db:
-            if class_id is None:
-                rows = db.execute('SELECT s.id,s.code,s.full_name,s.class_id,c.name AS class_name,s.consent_at FROM students s '
-                                  "JOIN classes c ON c.id=s.class_id WHERE s.school_id=? AND c.kind='class' ORDER BY c.name,s.full_name",
-                                  (sid,))
-            else:
-                rows = db.execute('SELECT s.id,s.code,s.full_name,s.class_id,c.name AS class_name,s.consent_at FROM students s '
-                                  "JOIN classes c ON c.id=s.class_id WHERE s.school_id=? AND s.class_id=? AND c.kind='class' "
-                                  'ORDER BY s.full_name', (sid, class_id))
-            students = [dict(r) for r in rows]
-            photos = {}
-            for p in db.execute('SELECT id,student_id,face_status,source FROM photos WHERE school_id=? ORDER BY id', (sid,)):
-                photos.setdefault(p['student_id'], []).append({'id': p['id'], 'face_status': p['face_status'], 'source': p['source']})
-        for s in students:
-            s['photos'] = photos.get(s['id'], [])
-            s['ai_ready'] = any(p['face_status'] == 'ok' for p in s['photos'])
-        return students
 
     def _student(self, db, sid, stid):
         row = db.execute('SELECT * FROM students WHERE id=? AND school_id=?', (stid, sid)).fetchone()
         if row is None:
-            raise NotFound('Ученик не найден')
+            raise NotFound('Сотрудник не найден')
         return dict(row)
-
-    @staticmethod
-    def _is_staff(db, person):
-        return db.execute("SELECT 1 FROM classes WHERE id=? AND kind='staff'", (person['class_id'],)).fetchone() is not None
-
-    def create_student(self, sid, payload, actor=None):
-        code = payload.get('code')
-        if code in (None, ''):
-            with self.connect() as db:
-                n = db.execute('SELECT COUNT(*) FROM students WHERE school_id=?', (sid,)).fetchone()[0]
-                while True:
-                    n += 1
-                    code = f'S{sid}-{n:05d}'
-                    if db.execute('SELECT 1 FROM students WHERE school_id=? AND code=?', (sid, code)).fetchone() is None:
-                        break
-        code = require_code(code, 'Код ученика')
-        full_name = require_text(payload.get('full_name'), 'ФИО', 120)
-        class_id = require_int(payload.get('class_id'), 'Класс', 1, 2**31)
-        if payload.get('consent_confirmed') is not True:
-            raise InputError('Требуется подтверждение согласия родителей/законных представителей')
-        with self.connect() as db:
-            self._class(db, sid, class_id)
-            try:
-                cur = db.execute('INSERT INTO students(school_id,class_id,code,full_name,consent_at,created_at) VALUES(?,?,?,?,?,?)',
-                                 (sid, class_id, code, full_name, iso(now_utc()), iso(now_utc())))
-            except sqlite3.IntegrityError:
-                raise InputError('Ученик с таким кодом уже есть в этой школе') from None
-            self._audit(db, actor, sid, 'student.create', code)
-            return {'id': cur.lastrowid, 'code': code, 'full_name': full_name}
-
-    def update_student(self, sid, stid, payload, actor=None):
-        with self.connect() as db:
-            st = self._student(db, sid, stid)
-            if 'full_name' in payload:
-                db.execute('UPDATE students SET full_name=? WHERE id=?', (require_text(payload['full_name'], 'ФИО'), stid))
-            if 'class_id' in payload:
-                if self._is_staff(db, st):
-                    raise InputError('Сотрудника нельзя перевести в класс')
-                cid = require_int(payload['class_id'], 'Класс', 1, 2**31)
-                self._class(db, sid, cid)
-                db.execute('UPDATE students SET class_id=? WHERE id=?', (cid, stid))
-            self._audit(db, actor, sid, 'student.update', st['code'])
-        return {'updated': True}
 
     def delete_student(self, sid, stid, actor=None):
         with self.connect() as db:
             st = self._student(db, sid, stid)
             files = [r['file_name'] for r in db.execute('SELECT file_name FROM photos WHERE student_id=?', (stid,))]
+            snaps = [r['snap'] for r in db.execute("SELECT snap FROM events WHERE student_id=? AND snap<>''", (stid,))]
             db.execute('DELETE FROM students WHERE id=?', (stid,))
-            self._audit(db, actor, sid, 'student.delete', st['code'])
+            self._audit(db, actor, sid, 'staff.delete', st['code'])
         for name in files:
             self._remove_photo_file(sid, name)
+        for name in snaps:
+            self._remove_snap(sid, name)
         return {'deleted': True, 'deleted_photos': len(files)}
 
     def _photo_path(self, sid, file_name) -> Path:
@@ -1142,7 +1045,7 @@ class Store:
             self._student(db, sid, stid)
             count = db.execute('SELECT COUNT(*) FROM photos WHERE student_id=? AND source=?', (stid, source)).fetchone()[0]
             if count >= (MAX_PHOTOS_PER_STUDENT if source == 'manual' else MAX_AUTO_PHOTOS):
-                raise InputError(f'Не более {MAX_PHOTOS_PER_STUDENT} фото на ученика')
+                raise InputError(f'Не более {MAX_PHOTOS_PER_STUDENT} фото на человека')
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix('.tmp')
             tmp.write_bytes(bytes(data))
@@ -1154,7 +1057,7 @@ class Store:
             except Exception:
                 tmp.unlink(missing_ok=True)
                 raise
-            self._audit(db, actor, sid, 'photo.add' if source == 'manual' else 'photo.auto_learn', f'student={stid}')
+            self._audit(db, actor, sid, 'photo.add' if source == 'manual' else 'photo.auto_learn', f'staff={stid}')
             return {'id': cur.lastrowid, 'face_status': face_status}
 
     def delete_photo(self, sid, pid, actor=None):
@@ -1163,7 +1066,7 @@ class Store:
             if row is None:
                 raise NotFound('Фото не найдено')
             db.execute('DELETE FROM photos WHERE id=?', (pid,))
-            self._audit(db, actor, sid, 'photo.delete', f"student={row['student_id']}")
+            self._audit(db, actor, sid, 'photo.delete', f"staff={row['student_id']}")
         self._remove_photo_file(sid, row['file_name'])
         return {'deleted': True}
 
@@ -1247,7 +1150,7 @@ class Store:
         room = require_text(payload.get('room'), 'Кабинет / зона', 80)
         kind = payload.get('kind')
         if kind not in CAMERA_KINDS:
-            raise InputError('Тип камеры: entry, exit, classroom или observe')
+            raise InputError('Тип камеры: entry, exit или observe')
         with self.connect() as db:
             self._school(db, sid)
             stype, url, nvr_id, channel, stream = self._camera_source(db, sid, payload)
@@ -1270,7 +1173,7 @@ class Store:
             room = require_text(payload.get('room', cur['room']), 'Кабинет / зона', 80)
             kind = payload.get('kind', cur['kind'])
             if kind not in CAMERA_KINDS:
-                raise InputError('Тип камеры: entry, exit, classroom или observe')
+                raise InputError('Тип камеры: entry, exit или observe')
             enabled = payload.get('enabled', bool(cur['enabled']))
             if enabled not in (True, False, 0, 1):
                 raise InputError('enabled: true или false')
@@ -1546,7 +1449,7 @@ class Store:
     def heartbeat(self, sid, payload):
         key = require_code(payload.get('camera_key'), 'camera_key')
         ok = payload.get('ok') is True
-        idle = payload.get('idle') is True  # worker sleeps outside lesson time: alive, but not watching
+        idle = payload.get('idle') is True  # worker sleeps outside the working day: alive, but not watching
         stats = {k: payload[k] for k in ('frames', 'faces', 'matches', 'small_faces', 'gallery', 'fps', 'width', 'height',
                                          'max_face', 'garbled')
                  if isinstance(payload.get(k), (int, float)) and not isinstance(payload.get(k), bool)}
@@ -1565,104 +1468,29 @@ class Store:
         return {'ok': True}
 
     def worker_schedule(self, sid, day=None):
-        """When each camera must be watched today (UTC ISO windows), so workers run unattended
-        and only spend CPU during lessons (classroom) or arrival/leaving time (entry/exit)."""
+        """When each gate camera must be watched today (UTC ISO windows): the worker runs unattended and spends CPU
+        only around the working day. 'observe' cameras get no window: they are for the live view only."""
         d = parse_day(day) if day else datetime.now(TZ).date()
         with self.connect() as db:
             school = self._school(db, sid)
-            cameras = [dict(r) for r in db.execute('SELECT id,camera_key,kind FROM cameras WHERE school_id=?', (sid,))]
-            lessons = [dict(r) for r in db.execute('SELECT camera_id,start_time,end_time FROM lessons WHERE school_id=? AND weekday=?',
-                                                   (sid, d.isoweekday()))]
-            has_staff = db.execute("SELECT 1 FROM students s JOIN classes c ON c.id=s.class_id "
-                                   "WHERE s.school_id=? AND c.kind='staff' LIMIT 1", (sid,)).fetchone() is not None
-
-        def at(hhmm):
-            return datetime.combine(d, dtime.fromisoformat(hhmm), TZ)
-
-        first = min((at(l['start_time']) for l in lessons), default=None)
-        last = max((at(l['end_time']) for l in lessons), default=None)
-        staff_day = None
+            cameras = [dict(r) for r in db.execute('SELECT camera_key,kind FROM cameras WHERE school_id=?', (sid,))]
+            has_staff = db.execute('SELECT 1 FROM students WHERE school_id=? LIMIT 1', (sid,)).fetchone() is not None
+        window = []
         if has_staff and str(d.isoweekday()) in school['staff_workdays'].split(','):
-            staff_day = (at(school['staff_start']), at(school['staff_end']))
-        windows = {}
-        for cam in cameras:
-            spans = []
-            if cam['kind'] == 'classroom':
-                spans = [(at(l['start_time']) - timedelta(minutes=PRE_LESSON_MINUTES), at(l['end_time']))
-                         for l in lessons if l['camera_id'] == cam['id']]
-            elif cam['kind'] == 'entry':
-                if first:
-                    spans.append((first - ENTRY_WINDOW_BEFORE, last + ENTRY_WINDOW_AFTER))
-                if staff_day:  # staff arrive and leave through the same gate: cover the whole working day
-                    spans.append((staff_day[0] - ENTRY_WINDOW_BEFORE, staff_day[1] + ENTRY_WINDOW_BEFORE))
-            elif cam['kind'] == 'exit':
-                if first:
-                    spans.append((first, last + ENTRY_WINDOW_BEFORE))
-                if staff_day:
-                    spans.append((staff_day[0] - ENTRY_WINDOW_BEFORE, staff_day[1] + ENTRY_WINDOW_BEFORE))
-            merged = []
-            for a, b in sorted(spans):
-                if merged and a <= merged[-1][1]:
-                    merged[-1][1] = max(merged[-1][1], b)
-                else:
-                    merged.append([a, b])
-            windows[cam['camera_key']] = [[iso(a), iso(b)] for a, b in merged]
-        return {'date': d.isoformat(), 'windows': windows}
-
-    # ------------------------------------------------------------------ lessons (schedule)
-    def list_lessons(self, sid, class_id=None):
-        query = ('SELECT l.id,l.class_id,c.name AS class_name,l.weekday,l.start_time,l.end_time,l.subject,l.teacher,'
-                 'l.camera_id,ca.name AS camera_name,ca.room AS room FROM lessons l JOIN classes c ON c.id=l.class_id '
-                 'LEFT JOIN cameras ca ON ca.id=l.camera_id WHERE l.school_id=?')
-        with self.connect() as db:
-            if class_id is None:
-                rows = db.execute(query + ' ORDER BY l.weekday,l.start_time,c.name', (sid,))
-            else:
-                rows = db.execute(query + ' AND l.class_id=? ORDER BY l.weekday,l.start_time', (sid, class_id))
-            return [dict(r) for r in rows]
-
-    def create_lesson(self, sid, payload, actor=None):
-        class_id = require_int(payload.get('class_id'), 'Класс', 1, 2**31)
-        weekday = require_int(payload.get('weekday'), 'День недели', 1, 7)
-        start = require_hhmm(payload.get('start_time'), 'Начало')
-        end = require_hhmm(payload.get('end_time'), 'Конец')
-        if end <= start:
-            raise InputError('Конец урока должен быть позже начала')
-        subject = require_text(payload.get('subject'), 'Предмет', 80)
-        teacher = require_text(payload.get('teacher', ''), 'Учитель', 120, allow_empty=True)
-        camera_id = payload.get('camera_id')
-        with self.connect() as db:
-            self._class(db, sid, class_id)
-            if camera_id in (None, '', 0):
-                camera_id = None
-            else:
-                camera_id = require_int(camera_id, 'Камера', 1, 2**31)
-                if db.execute('SELECT 1 FROM cameras WHERE id=? AND school_id=?', (camera_id, sid)).fetchone() is None:
-                    raise NotFound('Камера не найдена')
-            clash = db.execute('SELECT subject,start_time,end_time FROM lessons WHERE school_id=? AND class_id=? AND weekday=? '
-                               'AND start_time<? AND end_time>?', (sid, class_id, weekday, end, start)).fetchone()
-            if clash:
-                raise InputError(f"Пересекается с уроком «{clash['subject']}» {clash['start_time']}-{clash['end_time']}")
-            cur = db.execute('INSERT INTO lessons(school_id,class_id,weekday,start_time,end_time,subject,teacher,camera_id,created_at) '
-                             'VALUES(?,?,?,?,?,?,?,?,?)', (sid, class_id, weekday, start, end, subject, teacher, camera_id, iso(now_utc())))
-            self._audit(db, actor, sid, 'lesson.create', f'class={class_id} d{weekday} {start}-{end} {subject}')
-            return {'id': cur.lastrowid}
-
-    def delete_lesson(self, sid, lid, actor=None):
-        with self.connect() as db:
-            cur = db.execute('DELETE FROM lessons WHERE id=? AND school_id=?', (lid, sid))
-            if not cur.rowcount:
-                raise NotFound('Урок не найден')
-            self._audit(db, actor, sid, 'lesson.delete', str(lid))
-        return {'deleted': True}
+            midnight = datetime.combine(d, dtime(0, 0), TZ)
+            start = datetime.combine(d, dtime.fromisoformat(school['staff_start']), TZ) - WATCH_BEFORE
+            end = datetime.combine(d, dtime.fromisoformat(school['staff_end']), TZ) + WATCH_AFTER
+            window = [[iso(max(start, midnight)), iso(min(end, midnight + timedelta(hours=23, minutes=59)))]]
+        return {'date': d.isoformat(), 'windows': {c['camera_key']: window if c['kind'] in ('entry', 'exit') else [] for c in cameras}}
 
     # ------------------------------------------------------------------ events
-    def ingest(self, sid, payload):
-        """Store a device/worker event for school ``sid``.
+    def ingest(self, sid, payload, image=None):
+        """Store a device/worker event of organisation ``sid``; ``image`` is a JPEG crop of the person (optional).
 
         * access_granted from an entry/exit device with card/device_face -> verified.
-        * face_match from the AI worker -> verified above the school's auto threshold,
+        * face_match from the AI worker -> verified above the auto threshold,
           'pending' review between review and auto thresholds, dropped below.
+        * the same person at the same camera within REPEAT_WINDOW, with nothing in between -> one pass, not two.
         * motion/device_event/access_denied never identify a person.
         """
         camera_key = require_code(payload.get('camera_key'), 'camera_key')
@@ -1673,19 +1501,20 @@ class Store:
         method = payload.get('verification_method', 'none')
         if method not in METHODS:
             raise InputError('Unsupported verification_method')
+        if image is not None and (len(image) > MAX_SNAP_BYTES or sniff_image(image) != 'image/jpeg'):
+            image = None  # a bad picture must not lose the pass itself
         dt = parse_time(payload.get('observed_at'))
         local_day = dt.astimezone(TZ).date().isoformat()
+        snap = ''
         with self.connect() as db:
             school = self._school(db, sid)
             camera = db.execute('SELECT * FROM cameras WHERE camera_key=? AND school_id=?', (camera_key, sid)).fetchone()
             if camera is None:
                 raise InputError('Unknown camera_key; register camera first')
-            verified = False
-            review = 'none'
-            confidence = None
-            second = None
-            live = None
-            student_id = None
+            if db.execute('SELECT 1 FROM events WHERE school_id=? AND event_uid=?', (sid, event_uid)).fetchone():
+                return {'stored': False, 'duplicate': True, 'verified': False}  # the worker resends after a lost answer
+            verified, review = False, 'none'
+            confidence = second = live = student_id = None
             if event_type == 'access_granted' and method in ('card', 'device_face') and camera['kind'] in ('entry', 'exit'):
                 verified, review = True, 'auto'
             elif event_type == 'face_match':
@@ -1712,41 +1541,85 @@ class Store:
                 if st is None:
                     raise InputError('Unknown person_code; enrollment is required')
                 student_id = st['id']
+                prev = db.execute("SELECT camera_id,occurred_at,verified FROM events WHERE student_id=? AND local_day=? AND occurred_at<=? "
+                                  "AND (verified=1 OR review_status='pending') ORDER BY occurred_at DESC, id DESC LIMIT 1",
+                                  (student_id, local_day, iso(dt))).fetchone()
+                near = prev and prev['camera_id'] == camera['id'] and dt - from_iso(prev['occurred_at']) < REPEAT_WINDOW
+                if near and not prev['verified'] and not verified:  # keep a second doubtful sighting (two of them count), not a third
+                    near = db.execute("SELECT COUNT(*) FROM events WHERE student_id=? AND camera_id=? AND review_status='pending' "
+                                      'AND occurred_at>?', (student_id, camera['id'], iso(dt - REPEAT_WINDOW))).fetchone()[0] >= AGGREGATE_PENDING_HITS
+                elif near:
+                    near = prev['verified']
+                if near:
+                    return {'stored': False, 'reason': 'repeat'}
+                if image is not None:
+                    snap = f'{local_day}/{uuid.uuid4().hex}.jpg'
             else:
                 method = 'none'
             try:
                 cur = db.execute('INSERT INTO events(school_id,event_uid,camera_id,student_id,event_type,verification_method,confidence,'
-                                 'second_score,liveness,review_status,verified,occurred_at,local_day,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                                 'second_score,liveness,review_status,verified,snap,occurred_at,local_day,created_at) '
+                                 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                                  (sid, event_uid, camera['id'], student_id, event_type, method, confidence, second, live, review,
-                                  int(verified), iso(dt), local_day, iso(now_utc())))
+                                  int(verified), snap, iso(dt), local_day, iso(now_utc())))
             except sqlite3.IntegrityError:
                 return {'stored': False, 'duplicate': True, 'verified': False}
+            if snap:
+                try:
+                    path = self._snap_path(sid, snap)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(bytes(image))
+                except OSError:  # e.g. disk full: keep the pass, lose only its picture
+                    db.execute("UPDATE events SET snap='' WHERE id=?", (cur.lastrowid,))
         return {'stored': True, 'duplicate': False, 'id': cur.lastrowid, 'verified': verified,
                 'review_status': review, 'local_day': local_day}
 
-    def list_events(self, sid, day, limit=300):
-        parse_day(day)
+    # ------------------------------------------------------------------ photos of passes
+    def _snap_path(self, sid, name) -> Path:
+        if not re.fullmatch(r'\d{4}-\d\d-\d\d/[0-9a-f]{32}\.jpg', name or ''):
+            raise NotFound('Фото нет')
+        return self.snap_dir / str(int(sid)) / name
+
+    def _remove_snap(self, sid, name):
+        try:
+            self._snap_path(sid, name).unlink(missing_ok=True)
+        except (OSError, NotFound):
+            pass
+
+    def snap_file(self, sid, eid):
         with self.connect() as db:
-            return [dict(r) for r in db.execute(
-                '''SELECT e.id,e.event_type,e.verification_method,e.confidence,e.second_score,e.liveness,e.review_status,e.verified,e.occurred_at,
-                   s.code AS student_code,s.full_name,cl.name AS class_name,c.name AS camera_name,c.room,c.kind AS camera_kind
-                   FROM events e JOIN cameras c ON c.id=e.camera_id LEFT JOIN students s ON s.id=e.student_id
-                   LEFT JOIN classes cl ON cl.id=s.class_id
-                   WHERE e.school_id=? AND e.local_day=? ORDER BY e.occurred_at DESC LIMIT ?''', (sid, day, limit))]
+            row = db.execute('SELECT snap FROM events WHERE id=? AND school_id=?', (eid, sid)).fetchone()
+        path = self._snap_path(sid, row['snap'] if row else '')
+        if not path.is_file():
+            raise NotFound('Фото нет')
+        return path
+
+    def purge_snaps(self, today=None):
+        """Delete photos of passes older than each client's own limit. The passes themselves (time, camera) stay."""
+        today = today or datetime.now(TZ).date()
+        removed = 0
+        with self.connect() as db:
+            limits = {r['id']: r['snap_days'] for r in db.execute('SELECT id,snap_days FROM schools')}
+        for sid, days in limits.items():
+            cutoff = (today - timedelta(days=days)).isoformat()
+            with self.connect() as db:
+                db.execute("UPDATE events SET snap='' WHERE school_id=? AND local_day<? AND snap<>''", (sid, cutoff))
+            base = self.snap_dir / str(sid)
+            for folder in sorted(base.glob('????-??-??')) if base.is_dir() else []:
+                if folder.name < cutoff:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    removed += 1
+        return removed
 
     def list_reviews(self, sid, limit=200):
         with self.connect() as db:
             rows = [dict(r) for r in db.execute(
-                '''SELECT e.id,e.confidence,e.second_score,e.liveness,e.occurred_at,e.local_day,s.id AS student_id,s.code AS student_code,s.full_name,
-                   cl.name AS class_name,c.name AS camera_name,c.room
+                """SELECT e.id,e.confidence,e.second_score,e.liveness,e.occurred_at,e.local_day,e.snap<>'' AS has_snap,
+                   s.id AS staff_id,s.full_name,s.position,c.name AS camera_name,c.kind AS camera_kind,
+                   (SELECT p.id FROM photos p WHERE p.student_id=s.id ORDER BY p.source='manual' DESC, p.face_status='ok' DESC, p.id LIMIT 1) AS photo_id
                    FROM events e JOIN cameras c ON c.id=e.camera_id JOIN students s ON s.id=e.student_id
-                   JOIN classes cl ON cl.id=s.class_id
-                   WHERE e.school_id=? AND e.review_status='pending' ORDER BY e.occurred_at DESC LIMIT ?''', (sid, limit))]
-            for r in rows:
-                photo = db.execute("SELECT id FROM photos WHERE student_id=? ORDER BY face_status='ok' DESC, id LIMIT 1",
-                                   (r['student_id'],)).fetchone()
-                r['photo_id'] = photo['id'] if photo else None
-            return rows
+                   WHERE e.school_id=? AND e.review_status='pending' ORDER BY e.occurred_at DESC LIMIT ?""", (sid, limit))]
+        return rows
 
     def review_event(self, sid, eid, decision, actor=None):
         if decision not in ('confirm', 'reject'):
@@ -1759,185 +1632,6 @@ class Store:
                        ('confirmed' if decision == 'confirm' else 'rejected', int(decision == 'confirm'), (actor or {}).get('id'), eid))
             self._audit(db, actor, sid, 'review.' + decision, str(eid))
         return {'ok': True}
-
-    # ------------------------------------------------------------------ manual marks
-    def set_mark(self, sid, payload, actor=None):
-        student_id = require_int(payload.get('student_id'), 'Ученик', 1, 2**31)
-        lesson_id = require_int(payload.get('lesson_id'), 'Урок', 1, 2**31)
-        day = parse_day(payload.get('day'))
-        status = payload.get('status')
-        note = require_text(payload.get('note', ''), 'Комментарий', 200, allow_empty=True)
-        with self.connect() as db:
-            st = self._student(db, sid, student_id)
-            lesson = db.execute('SELECT * FROM lessons WHERE id=? AND school_id=?', (lesson_id, sid)).fetchone()
-            if lesson is None:
-                raise NotFound('Урок не найден')
-            if lesson['class_id'] != st['class_id']:
-                raise InputError('Ученик не относится к классу этого урока')
-            if lesson['weekday'] != day.isoweekday():
-                raise InputError('Этот урок не проходит в выбранный день')
-            if day > datetime.now(TZ).date():
-                raise InputError('Нельзя отмечать будущие даты')
-            if status == 'clear':
-                db.execute('DELETE FROM marks WHERE student_id=? AND lesson_id=? AND day=?', (student_id, lesson_id, day.isoformat()))
-            elif status in MARK_STATUSES:
-                db.execute('INSERT INTO marks(school_id,student_id,lesson_id,day,status,note,set_by,set_at) VALUES(?,?,?,?,?,?,?,?) '
-                           'ON CONFLICT(student_id,lesson_id,day) DO UPDATE SET status=excluded.status,note=excluded.note,'
-                           'set_by=excluded.set_by,set_at=excluded.set_at',
-                           (sid, student_id, lesson_id, day.isoformat(), status, note, (actor or {}).get('id'), iso(now_utc())))
-            else:
-                raise InputError('Статус: present, late, absent, excused или clear')
-            self._audit(db, actor, sid, 'mark.set', f"{st['code']} lesson={lesson_id} {day} {status}")
-        return {'ok': True}
-
-    # ------------------------------------------------------------------ attendance engine
-    def _coverage(self, db, camera_id, start, end):
-        minutes = max(1, int((end - start).total_seconds() // 60))
-        count = db.execute('SELECT COUNT(*) FROM camera_uptime WHERE camera_id=? AND minute>=? AND minute<?',
-                           (camera_id, minute_key(start), minute_key(end))).fetchone()[0]
-        return min(1.0, count / minutes)
-
-    def attendance(self, sid, class_id, day, now=None):
-        """Per-lesson attendance grid for one class and day.
-
-        Priority: manual mark > AI/ACS evidence > camera-health-aware automatic decision.
-        * seen with high confidence, or >= AGGREGATE_PENDING_HITS medium-confidence sightings
-          in the lesson window -> present / late (fully automatic);
-        * a single medium-confidence sighting -> needs_review;
-        * camera verifiably worked (coverage >= MIN_CAMERA_COVERAGE) but child never seen
-          -> 'absent' when the school's auto_absent is on, otherwise 'not_seen';
-        * camera offline / no evidence source -> 'no_data': the system cannot know, so it never
-          guesses (a broken camera must not turn a whole class "absent").
-        """
-        d = parse_day(day)
-        now = now or now_utc()
-        with self.connect() as db:
-            school = self._school(db, sid)
-            cls = self._class(db, sid, class_id)
-            students = [dict(r) for r in db.execute('SELECT id,code,full_name FROM students WHERE school_id=? AND class_id=? '
-                                                    'ORDER BY full_name', (sid, class_id))]
-            lessons = [dict(r) for r in db.execute(
-                'SELECT l.id,l.start_time,l.end_time,l.subject,l.teacher,l.camera_id,c.name AS camera_name,c.room '
-                'FROM lessons l LEFT JOIN cameras c ON c.id=l.camera_id '
-                'WHERE l.school_id=? AND l.class_id=? AND l.weekday=? ORDER BY l.start_time', (sid, class_id, d.isoweekday()))]
-            events = db.execute(
-                'SELECT e.student_id,e.camera_id,e.occurred_at,e.verified,e.review_status,c.kind FROM events e '
-                'JOIN cameras c ON c.id=e.camera_id JOIN students s ON s.id=e.student_id '
-                'WHERE e.school_id=? AND e.local_day=? AND s.class_id=?', (sid, d.isoformat(), class_id)).fetchall()
-            marks = {(m['student_id'], m['lesson_id']): dict(m) for m in db.execute(
-                'SELECT m.student_id,m.lesson_id,m.status,m.note,u.full_name AS set_by_name FROM marks m '
-                'LEFT JOIN users u ON u.id=m.set_by JOIN students s ON s.id=m.student_id '
-                'WHERE m.school_id=? AND m.day=? AND s.class_id=?', (sid, d.isoformat(), class_id))}
-            has_entry_devices = db.execute("SELECT COUNT(*) FROM cameras WHERE school_id=? AND kind='entry'", (sid,)).fetchone()[0] > 0
-            # entry devices (turnstiles) send no heartbeat: treat them as working if they reported anyone that day
-            entry_worked = db.execute("SELECT COUNT(*) FROM events e JOIN cameras c ON c.id=e.camera_id WHERE e.school_id=? "
-                                      "AND e.local_day=? AND c.kind='entry' AND e.verified=1", (sid, d.isoformat())).fetchone()[0] > 0
-            auto_absent = bool(school['auto_absent'])
-            grace = timedelta(minutes=school['late_grace_min'])
-            for lesson in lessons:
-                start = datetime.combine(d, dtime.fromisoformat(lesson['start_time']), TZ)
-                end = datetime.combine(d, dtime.fromisoformat(lesson['end_time']), TZ)
-                lesson['_start'], lesson['_end'] = start, end
-                lesson['state'] = 'upcoming' if now < start else ('in_progress' if now < end else 'finished')
-                lesson['coverage'] = None
-                if lesson['camera_id'] and now >= start:
-                    lesson['coverage'] = round(self._coverage(db, lesson['camera_id'], start, min(now, end)), 2)
-
-        by_student = {}
-        entry_first = {}
-        for e in events:
-            t = from_iso(e['occurred_at'])
-            by_student.setdefault(e['student_id'], []).append((e['camera_id'], t, e['verified'], e['review_status']))
-            if e['verified'] and e['kind'] == 'entry':
-                if e['student_id'] not in entry_first or t < entry_first[e['student_id']]:
-                    entry_first[e['student_id']] = t
-
-        def cell(lesson, student):
-            mark = marks.get((student['id'], lesson['id']))
-            if mark:
-                return {'status': mark['status'], 'source': 'manual', 'note': mark['note'], 'by': mark['set_by_name']}
-            start, end = lesson['_start'], lesson['_end']
-            if now < start:
-                return {'status': 'upcoming', 'source': None}
-            evs = by_student.get(student['id'], [])
-            if lesson['camera_id']:
-                window = start - timedelta(minutes=PRE_LESSON_MINUTES)
-                in_window = [(t, ok, rs) for cam, t, ok, rs in evs if cam == lesson['camera_id'] and window <= t <= end]
-                seen = [t for t, ok, _ in in_window if ok]
-                pending = [t for t, _, rs in in_window if rs == 'pending']
-                if not seen and len(pending) >= AGGREGATE_PENDING_HITS:
-                    seen = pending  # repeated medium-confidence sightings of the same child -> accept automatically
-                if seen:
-                    first = min(seen)
-                    return {'status': 'present' if first <= start + grace else 'late', 'source': 'ai', 'first_seen': iso(first)}
-                if pending:
-                    return {'status': 'needs_review', 'source': 'ai'}
-                if now < end:
-                    return {'status': 'in_progress', 'source': None}
-                if (lesson['coverage'] or 0) >= MIN_CAMERA_COVERAGE:
-                    return {'status': 'absent' if auto_absent else 'not_seen', 'source': 'ai'}
-                return {'status': 'no_data', 'source': None}
-            first_in = entry_first.get(student['id'])
-            if first_in and first_in <= start + grace:
-                return {'status': 'present', 'source': 'entry', 'first_seen': iso(first_in)}
-            if first_in and first_in <= end:
-                return {'status': 'late', 'source': 'entry', 'first_seen': iso(first_in)}
-            if now < end:
-                return {'status': 'in_progress', 'source': None}
-            if has_entry_devices and entry_worked:
-                return {'status': 'absent' if auto_absent else 'not_seen', 'source': 'entry'}
-            return {'status': 'no_data', 'source': None}
-
-        rows = []
-        for st in students:
-            rows.append({'student': st, 'cells': {str(l['id']): cell(l, st) for l in lessons}})
-        out_lessons = []
-        for l in lessons:
-            counts = {}
-            for r in rows:
-                s = r['cells'][str(l['id'])]['status']
-                counts[s] = counts.get(s, 0) + 1
-            out_lessons.append({k: v for k, v in l.items() if not k.startswith('_')} | {'counts': counts})
-        return {'date': d.isoformat(), 'weekday': d.isoweekday(), 'timezone': TZ_NAME,
-                'class': cls, 'late_grace_min': school['late_grace_min'],
-                'lessons': out_lessons, 'rows': rows}
-
-    def overview(self, sid, day=None, now=None):
-        day = day or local_today()
-        d = parse_day(day)
-        now = now or now_utc()
-        with self.connect() as db:
-            school = self._school(db, sid)
-            pupils = "SELECT s.id FROM students s JOIN classes c ON c.id=s.class_id WHERE s.school_id=? AND c.kind='class'"
-            total = db.execute(f'SELECT COUNT(*) FROM ({pupils})', (sid,)).fetchone()[0]
-            seen = db.execute(f'''SELECT COUNT(*) FROM (
-                    SELECT student_id FROM events WHERE school_id=? AND local_day=? AND verified=1 AND student_id IN ({pupils})
-                    UNION SELECT student_id FROM marks WHERE school_id=? AND day=? AND status IN ('present','late'))''',
-                              (sid, day, sid, sid, day)).fetchone()[0]
-            pending = db.execute("SELECT COUNT(*) FROM events WHERE school_id=? AND review_status='pending'", (sid,)).fetchone()[0]
-            ai_ready = db.execute(f"SELECT COUNT(DISTINCT student_id) FROM photos WHERE school_id=? AND face_status='ok' "
-                                  f'AND student_id IN ({pupils})', (sid, sid)).fetchone()[0]
-            no_photo = db.execute(f'SELECT COUNT(*) FROM ({pupils}) s WHERE NOT EXISTS '
-                                  '(SELECT 1 FROM photos p WHERE p.student_id=s.id)', (sid,)).fetchone()[0]
-            lessons = [dict(r) for r in db.execute(
-                'SELECT l.id,l.class_id,c.name AS class_name,l.start_time,l.end_time,l.subject,l.teacher,l.camera_id,'
-                'ca.name AS camera_name,ca.room FROM lessons l JOIN classes c ON c.id=l.class_id '
-                'LEFT JOIN cameras ca ON ca.id=l.camera_id WHERE l.school_id=? AND l.weekday=? ORDER BY l.start_time,c.name',
-                (sid, d.isoweekday()))]
-        cameras = self.list_cameras(sid)
-        cam_online = {c['id']: c['online'] for c in cameras}
-        for l in lessons:
-            start = datetime.combine(d, dtime.fromisoformat(l['start_time']), TZ)
-            end = datetime.combine(d, dtime.fromisoformat(l['end_time']), TZ)
-            l['state'] = 'upcoming' if now < start else ('in_progress' if now < end else 'finished')
-            l['camera_online'] = cam_online.get(l['camera_id']) if l['camera_id'] else None
-        events = self.list_events(sid, day, limit=12)
-        return {'school': school, 'date': day, 'timezone': TZ_NAME,
-                'stats': {'students': total, 'seen_today': seen, 'not_seen': max(0, total - seen),
-                          'pending_reviews': pending, 'ai_ready': ai_ready, 'no_photo': no_photo,
-                          'cameras': len(cameras), 'cameras_online': sum(c['online'] for c in cameras),
-                          'lessons_today': len(lessons)},
-                'lessons': lessons, 'cameras': cameras, 'events': events}
 
     # ------------------------------------------------------------------ staff: teachers & employees seen by gate (KPP) cameras
     # Staff are stored as people of a hidden 'staff' group, so photos, the AI worker, self-learning and the
@@ -2008,7 +1702,7 @@ class Store:
                 cur = db.execute('INSERT INTO students(school_id,class_id,code,full_name,position,phone,consent_at,created_at) '
                                  'VALUES(?,?,?,?,?,?,?,?)', (sid, group, code, full_name, position, phone, iso(now_utc()), iso(now_utc())))
             except sqlite3.IntegrityError:
-                raise InputError('Этот код уже занят (ученик или сотрудник)') from None
+                raise InputError('Этот код уже занят другим сотрудником') from None
             self._audit(db, actor, sid, 'staff.create', code)
             return {'id': cur.lastrowid, 'code': code, 'full_name': full_name, 'position': position, 'phone': phone}
 
@@ -2054,77 +1748,171 @@ class Store:
             self._audit(db, actor, sid, 'staff.mark', f"{member['code']} {day} {status}")
         return {'ok': True}
 
-    def staff_attendance(self, sid, day, now=None):
-        """Arrival / last sighting of every staff member for one day.
+    @staticmethod
+    def _timeline(passes, break_min, day_end, now):
+        """Bars of one day from the ordered confirmed passes [(datetime, kind)].
 
-        Any camera counts as evidence (gate cameras first of all, but a teacher seen by a classroom camera is
-        certainly at school). Like the student journal, the system never guesses: 'absent' is set only when
-        the gate (entry/exit) cameras demonstrably worked that day; otherwise 'no_data'."""
-        d = parse_day(day)
+        Returns (segments, info). Segments are [start, end, 'in'|'out'|'unknown']:
+        * 'in'  - inside: from an entry (or the first sighting) to the last exit camera before the next entry;
+        * 'out' - outside during the working day (red in the panel); shorter than break_min counts as inside;
+        * 'unknown' - the last pass was an entry and the day is over: nobody saw the person leave, so no hours are invented.
+        A missed pass never turns into an accusation: of two exits in a row the later one counts."""
+        segs, inside, since, last_exit = [], False, None, None
+        for t, kind in passes:
+            if kind == 'exit':
+                if since is None:
+                    since = t
+                inside, last_exit = False, t
+            else:
+                if last_exit is not None and t - last_exit >= timedelta(minutes=break_min) and last_exit < day_end:
+                    if last_exit > since:
+                        segs.append([since, last_exit, 'in'])
+                    segs.append([last_exit, min(t, max(day_end, last_exit)), 'out'])
+                    since = t
+                elif last_exit is not None and last_exit >= day_end:  # came back after hours: not an absence
+                    segs.append([since, last_exit, 'in'])
+                    since = t
+                elif since is None:
+                    since = t
+                inside, last_exit = True, None
+        info = {'inside': False, 'left_at': None, 'no_exit': False}
+        if since is None:
+            return segs, info
+        if inside:
+            if now < day_end or (now - passes[-1][0] < timedelta(hours=1) and now.astimezone(TZ).date() == since.astimezone(TZ).date()):
+                segs.append([since, max(now, since), 'in'])
+                info['inside'] = True
+            else:
+                last = passes[-1][0]
+                if last > since:
+                    segs.append([since, last, 'in'])
+                segs.append([last, max(day_end, last), 'unknown'])
+                info['no_exit'] = True
+        else:
+            segs.append([since, last_exit, 'in'])
+            info['left_at'] = last_exit
+            until = min(now, day_end)
+            if until - last_exit >= timedelta(minutes=break_min):  # left before the end of the day and did not return
+                segs.append([last_exit, until, 'out'])
+        return [x for x in segs if x[1] > x[0]], info
+
+    def _staff_days(self, db, sid, days, staff_id=None, now=None):
+        """{day: {'workday', 'gate_worked', 'rows': [...]}} for one or all employees."""
         now = now or now_utc()
-        with self.connect() as db:
-            school = self._school(db, sid)
-            people = self._staff_rows(db, sid)
-            events = db.execute(
-                "SELECT e.student_id,e.occurred_at,e.verified,c.name AS camera_name,c.kind FROM events e "
-                "JOIN cameras c ON c.id=e.camera_id JOIN students s ON s.id=e.student_id JOIN classes cl ON cl.id=s.class_id "
-                "WHERE e.school_id=? AND e.local_day=? AND cl.kind='staff' AND (e.verified=1 OR e.review_status='pending') "
-                "ORDER BY e.occurred_at", (sid, d.isoformat())).fetchall()
-            marks = {m['student_id']: dict(m) for m in db.execute(
-                'SELECT m.student_id,m.status,m.note,u.full_name AS set_by_name FROM staff_marks m '
-                'LEFT JOIN users u ON u.id=m.set_by WHERE m.school_id=? AND m.day=?', (sid, d.isoformat()))}
-            gate = [r['id'] for r in db.execute("SELECT id FROM cameras WHERE school_id=? AND kind IN ('entry','exit')", (sid,))]
-            day_start = datetime.combine(d, dtime(0, 0), TZ)
-            gate_q = ','.join('?' * len(gate))
+        school = self._school(db, sid)
+        people = [p for p in self._staff_rows(db, sid) if staff_id is None or p['id'] == staff_id]
+        first, last = min(days).isoformat(), max(days).isoformat()
+        who, args = ('', ()) if staff_id is None else (' AND e.student_id=?', (staff_id,))
+        events = {}
+        for e in db.execute("SELECT e.id,e.student_id,e.local_day,e.occurred_at,e.verified,e.snap<>'' AS has_snap,c.kind,c.name AS camera_name "
+                            "FROM events e JOIN cameras c ON c.id=e.camera_id WHERE e.school_id=? AND e.local_day BETWEEN ? AND ? "
+                            f"AND e.student_id IS NOT NULL AND (e.verified=1 OR e.review_status='pending'){who} ORDER BY e.occurred_at,e.id",
+                            (sid, first, last, *args)):
+            events.setdefault((e['student_id'], e['local_day']), []).append(e)
+        marks = {(m['student_id'], m['day']): m for m in db.execute(
+            'SELECT m.student_id,m.day,m.status,m.note,u.full_name AS set_by_name FROM staff_marks m LEFT JOIN users u ON u.id=m.set_by '
+            'WHERE m.school_id=? AND m.day BETWEEN ? AND ?', (sid, first, last))}
+        gate = [r['id'] for r in db.execute("SELECT id FROM cameras WHERE school_id=? AND kind IN ('entry','exit')", (sid,))]
+        gate_q = ','.join('?' * len(gate))
+        out = {}
+        for d in days:
+            key = d.isoformat()
+            midnight = datetime.combine(d, dtime(0, 0), TZ)
             gate_worked = bool(gate) and (
                 db.execute(f'SELECT 1 FROM camera_uptime WHERE camera_id IN ({gate_q}) AND minute>=? AND minute<? LIMIT 1',
-                           (*gate, minute_key(day_start), minute_key(day_start + timedelta(days=1)))).fetchone() is not None
-                or db.execute(f'SELECT 1 FROM events WHERE camera_id IN ({gate_q}) AND local_day=? AND verified=1 LIMIT 1',
-                              (*gate, d.isoformat())).fetchone() is not None)
-        start = datetime.combine(d, dtime.fromisoformat(school['staff_start']), TZ)
-        end = datetime.combine(d, dtime.fromisoformat(school['staff_end']), TZ)
-        grace = timedelta(minutes=school['staff_grace_min'])
-        workday = str(d.isoweekday()) in school['staff_workdays'].split(',')
-        by_person = {}
-        for e in events:
-            by_person.setdefault(e['student_id'], []).append(e)
+                           (*gate, minute_key(midnight), minute_key(midnight + timedelta(days=1)))).fetchone() is not None
+                or db.execute(f'SELECT 1 FROM events WHERE school_id=? AND camera_id IN ({gate_q}) AND local_day=? AND verified=1 LIMIT 1',
+                              (sid, *gate, key)).fetchone() is not None)
+            workday = str(d.isoweekday()) in school['staff_workdays'].split(',')
+            start = datetime.combine(d, dtime.fromisoformat(school['staff_start']), TZ)
+            end = datetime.combine(d, dtime.fromisoformat(school['staff_end']), TZ)
+            grace = timedelta(minutes=school['staff_grace_min'])
+            rows = []
+            for p in people:
+                evs = events.get((p['id'], key), [])
+                confirmed = [e for e in evs if e['verified']]
+                pending = [e for e in evs if not e['verified']]
+                seen = confirmed or (pending if len(pending) >= AGGREGATE_PENDING_HITS else [])
+                segs, info = self._timeline([(from_iso(e['occurred_at']), e['kind']) for e in seen], school['break_min'],
+                                            end if workday else midnight, now)
+                minutes = lambda kind: round(sum((b - a).total_seconds() for a, b, k in segs if k == kind) / 60)  # noqa: E731
+                snaps = [e['id'] for e in seen if e['has_snap']]
+                row = {'person': p, 'source': None, 'passes': len(evs), 'pending': len(pending),
+                       'first_seen': seen[0]['occurred_at'] if seen else None, 'first_camera': seen[0]['camera_name'] if seen else None,
+                       'last_seen': seen[-1]['occurred_at'] if seen else None, 'last_camera': seen[-1]['camera_name'] if seen else None,
+                       'segments': [[iso(a), iso(b), k] for a, b, k in segs], 'inside': info['inside'],
+                       'left_at': iso(info['left_at']) if info['left_at'] else None, 'no_exit': info['no_exit'],
+                       'worked_min': None if info['no_exit'] else minutes('in'), 'out_min': minutes('out'),
+                       'left_early': bool(workday and info['left_at'] and now >= end and info['left_at'] < end - grace),
+                       'snap_id': snaps[-1] if snaps else None}
+                mark = marks.get((p['id'], key))
+                if mark:
+                    row.update(status=mark['status'], source='manual', note=mark['note'], by=mark['set_by_name'])
+                elif seen:
+                    late = workday and from_iso(seen[0]['occurred_at']) > start + grace
+                    row.update(status='late' if late else 'present', source='camera')
+                elif pending:
+                    row['status'] = 'needs_review'
+                elif not workday:
+                    row['status'] = 'day_off'
+                elif now < start + grace:
+                    row['status'] = 'upcoming'
+                elif not gate_worked:
+                    row['status'] = 'no_data'
+                else:
+                    row['status'] = 'not_seen' if now < end else 'absent'
+                rows.append(row)
+            out[key] = {'date': key, 'weekday': d.isoweekday(), 'workday': workday, 'gate_worked': gate_worked, 'rows': rows}
+        return out
 
-        rows, counts = [], {}
-        for p in people:
-            evs = by_person.get(p['id'], [])
-            confirmed = [e for e in evs if e['verified']]
-            pending = [e for e in evs if not e['verified']]
-            seen = confirmed or (pending if len(pending) >= AGGREGATE_PENDING_HITS else [])
-            row = {'person': p, 'source': None, 'first_seen': None, 'first_camera': None, 'last_seen': None,
-                   'last_camera': None, 'sightings': len(seen), 'left_early': False}
-            if seen:
-                first, last = seen[0], seen[-1]
-                row.update(first_seen=first['occurred_at'], first_camera=first['camera_name'],
-                           last_seen=last['occurred_at'], last_camera=last['camera_name'])
-                last_t = from_iso(last['occurred_at'])
-                row['left_early'] = (workday and now >= end and last['kind'] == 'exit' and last_t < end - grace)
-            mark = marks.get(p['id'])
-            if mark:
-                row.update(status=mark['status'], source='manual', note=mark['note'], by=mark['set_by_name'])
-            elif seen:
-                late = workday and from_iso(seen[0]['occurred_at']) > start + grace
-                row.update(status='late' if late else 'present', source='camera')
-            elif pending:
-                row['status'] = 'needs_review'
-            elif not workday:
-                row['status'] = 'day_off'
-            elif now < start + grace:
-                row['status'] = 'upcoming'
-            elif not gate_worked:
-                row['status'] = 'no_data'
-            else:
-                row['status'] = 'not_seen' if now < end else 'absent'
-            counts[row['status']] = counts.get(row['status'], 0) + 1
-            rows.append(row)
-        return {'date': d.isoformat(), 'weekday': d.isoweekday(), 'workday': workday, 'timezone': TZ_NAME,
-                'staff_start': school['staff_start'], 'staff_end': school['staff_end'], 'staff_grace_min': school['staff_grace_min'],
-                'staff_workdays': school['staff_workdays'], 'gate_cameras': len(gate), 'gate_worked': gate_worked,
-                'counts': counts, 'rows': rows}
+    def staff_attendance(self, sid, day, now=None):
+        """One day of the whole staff. The system never guesses: 'absent' is set only when the gate cameras
+        demonstrably worked that day; otherwise 'no_data'."""
+        d = parse_day(day)
+        with self.connect() as db:
+            sheet = self._staff_days(db, sid, [d], now=now)[d.isoformat()]
+            school = self._school(db, sid)
+            photos = self._avatars(db, sid)
+            sheet['gate_cameras'] = db.execute("SELECT COUNT(*) FROM cameras WHERE school_id=? AND kind IN ('entry','exit')", (sid,)).fetchone()[0]
+            sheet['pending_reviews'] = db.execute("SELECT COUNT(*) FROM events WHERE school_id=? AND review_status='pending'", (sid,)).fetchone()[0]
+        counts = {}
+        for r in sheet['rows']:
+            r['person']['photo_id'] = photos.get(r['person']['id'])
+            counts[r['status']] = counts.get(r['status'], 0) + 1
+        return {**sheet, 'timezone': TZ_NAME, 'counts': counts,
+                **{k: school[k] for k in ('staff_start', 'staff_end', 'staff_grace_min', 'staff_workdays', 'break_min')}}
+
+    def staff_week(self, sid, pid, day, now=None):
+        """Monday to Sunday of one employee, with every pass (and whether it has a photo)."""
+        d = parse_day(day)
+        monday = d - timedelta(days=d.isoweekday() - 1)
+        days = [monday + timedelta(days=i) for i in range(7)]
+        with self.connect() as db:
+            self._staff_member(db, sid, pid)
+            sheets = self._staff_days(db, sid, days, staff_id=pid, now=now)
+            school = self._school(db, sid)
+            passes = {}
+            for e in db.execute("SELECT e.id,e.local_day,e.occurred_at,e.confidence,e.liveness,e.verification_method,e.review_status,"
+                                "e.snap<>'' AS has_snap,c.name AS camera_name,c.kind FROM events e JOIN cameras c ON c.id=e.camera_id "
+                                "WHERE e.school_id=? AND e.student_id=? AND e.local_day BETWEEN ? AND ? AND e.review_status<>'rejected' "
+                                "ORDER BY e.occurred_at DESC,e.id DESC", (sid, pid, days[0].isoformat(), days[-1].isoformat())):
+                passes.setdefault(e['local_day'], []).append({k: e[k] for k in e.keys() if k != 'local_day'})
+            photo = self._avatars(db, sid).get(pid)
+        out, person = [], None
+        for key, sheet in sheets.items():
+            row = sheet['rows'][0]
+            person = {**row.pop('person'), 'photo_id': photo}
+            out.append({**{k: sheet[k] for k in ('date', 'weekday', 'workday')}, **row, 'pass_list': passes.get(key, [])})
+        return {'person': person, 'from': days[0].isoformat(), 'to': days[-1].isoformat(), 'days': out,
+                **{k: school[k] for k in ('staff_start', 'staff_end', 'staff_grace_min', 'break_min')}}
+
+    @staticmethod
+    def _avatars(db, sid):
+        """{person_id: photo_id}: the uploaded portrait first, a camera-learned one only when there is no other."""
+        out = {}
+        for p in db.execute("SELECT id,student_id FROM photos WHERE school_id=? ORDER BY source='manual' DESC, face_status='ok' DESC, id", (sid,)):
+            out.setdefault(p['student_id'], p['id'])
+        return out
 
     def export_staff(self, sid, date_from, date_to):
         d1, d2 = parse_day(date_from), parse_day(date_to)
@@ -2133,47 +1921,73 @@ class Store:
 
         def hhmm(v):
             return from_iso(v).astimezone(TZ).strftime('%H:%M') if v else ''
+
+        def span(minutes):
+            return '' if minutes is None else f'{minutes // 60}:{minutes % 60:02d}'
         rows = []
-        d = d1
-        while d <= d2:
-            report = self.staff_attendance(sid, d.isoformat())
-            for r in report['rows']:
+        with self.connect() as db:
+            sheets = self._staff_days(db, sid, [d1 + timedelta(days=i) for i in range((d2 - d1).days + 1)])
+        for key, sheet in sheets.items():
+            for r in sheet['rows']:
                 p = r['person']
-                rows.append([d.isoformat(), p['full_name'], p['position'], p['code'],
-                             self.STATUS_LETTER.get(r['status'], ''), self.STAFF_STATUS_TEXT.get(r['status'], r['status']),
-                             hhmm(r['first_seen']), r['first_camera'] or '', hhmm(r['last_seen']), r['last_camera'] or '',
-                             'ушёл раньше' if r['left_early'] else '',
-                             {'manual': 'вручную', 'camera': 'камера'}.get(r['source'], ''), r.get('note', '')])
-            d += timedelta(days=1)
-        header = ['Дата', 'ФИО', 'Должность', 'Код', 'Отметка', 'Статус', 'Пришёл', 'Камера прихода',
-                  'Последний раз', 'Камера', 'Примечание', 'Источник', 'Комментарий']
+                notes = [x for x in ('ушёл раньше' if r['left_early'] else '', 'выход не виден' if r['no_exit'] else '') if x]
+                rows.append([key, p['full_name'], p['position'], p['code'], self.STATUS_LETTER.get(r['status'], ''),
+                             self.STAFF_STATUS_TEXT.get(r['status'], r['status']), hhmm(r['first_seen']), hhmm(r['left_at']),
+                             span(r['worked_min']) if r['first_seen'] else '', span(r['out_min']) if r['out_min'] else '',
+                             ', '.join(notes), {'manual': 'вручную', 'camera': 'камера'}.get(r['source'], ''), r.get('note', '')])
+        header = ['Дата', 'ФИО', 'Должность', 'Код', 'Отметка', 'Статус', 'Пришёл', 'Ушёл', 'На месте, ч:мм', 'Выходил, ч:мм',
+                  'Примечание', 'Источник', 'Комментарий']
         return header, rows
 
+    def setup_state(self, sid):
+        """What is already done in the cabinet's setup (the panel shows it as a checklist)."""
+        cameras = self.list_cameras(sid)
+        with self.connect() as db:
+            school = self._school(db, sid)
+            count = lambda q: db.execute(q, (sid,)).fetchone()[0]  # noqa: E731
+            staff = count('SELECT COUNT(*) FROM students WHERE school_id=?')
+            ready = count("SELECT COUNT(DISTINCT student_id) FROM photos WHERE school_id=? AND face_status='ok'")
+            with_photo = count('SELECT COUNT(DISTINCT student_id) FROM photos WHERE school_id=?')
+            tokens = count('SELECT COUNT(*) FROM api_tokens WHERE school_id=? AND revoked=0')
+            chats = count("SELECT COUNT(*) FROM tg_links WHERE school_id=? AND kind IN ('staff','group') AND active=1")
+            people_chats = count('SELECT COUNT(DISTINCT student_id) FROM tg_people WHERE school_id=? AND active=1')
+            admins = count('SELECT COUNT(*) FROM users WHERE school_id=? AND active=1')
+            pending = count("SELECT COUNT(*) FROM events WHERE school_id=? AND review_status='pending'")
+            hours_set = db.execute("SELECT 1 FROM audit WHERE school_id=? AND action='school.update' AND detail LIKE '%staff_start%' LIMIT 1",
+                                   (sid,)).fetchone() is not None
+        seen = max((c['last_seen_at'] for c in cameras if c['last_seen_at']), default=None)
+        return {'school': school, 'staff': staff, 'staff_with_photo': with_photo, 'staff_ready': ready, 'cameras': len(cameras),
+                'gate': {k: sum(1 for c in cameras if c['kind'] == k and c['enabled']) for k in ('entry', 'exit')},
+                'cameras_online': sum(1 for c in cameras if c['seen_recently']), 'tokens': tokens, 'worker': self.worker_status(sid),
+                'worker_seen_at': seen, 'telegram_chats': chats, 'telegram_people': people_chats, 'admins': admins, 'hours_set': hours_set, 'pending_reviews': pending}
+
     # ------------------------------------------------------------------ maintenance
+
     def purge(self, days: int):
         days = require_int(days, 'days', 7, 3650)
         cutoff = (datetime.now(TZ).date() - timedelta(days=days)).isoformat()
         with self.connect() as db:
+            snaps = [(r['school_id'], r['snap']) for r in db.execute("SELECT school_id,snap FROM events WHERE local_day<? AND snap<>''", (cutoff,))]
             ev = db.execute('DELETE FROM events WHERE local_day<?', (cutoff,)).rowcount
-            mk = db.execute('DELETE FROM marks WHERE day<?', (cutoff,)).rowcount
-            mk += db.execute('DELETE FROM staff_marks WHERE day<?', (cutoff,)).rowcount
+            mk = db.execute('DELETE FROM staff_marks WHERE day<?', (cutoff,)).rowcount
             up = db.execute('DELETE FROM camera_uptime WHERE minute<?', (cutoff,)).rowcount
             au = db.execute('DELETE FROM audit WHERE at<?', (cutoff,)).rowcount
             db.execute('DELETE FROM sessions WHERE expires_at<?', (iso(now_utc()),))
             self._audit(db, None, None, 'maintenance.purge', f'before {cutoff}: events={ev} marks={mk}')
+        for sid, name in snaps:
+            self._remove_snap(sid, name)
         return {'events': ev, 'marks': mk, 'uptime': up, 'audit': au, 'cutoff': cutoff}
 
     # ------------------------------------------------------------------ invitations (no passwords sent around)
     def create_invite(self, payload, actor):
         """One-time 72 h link that lets a person set their own login and password."""
         role = payload.get('role')
-        if role not in ('school_admin', 'teacher'):
-            raise InputError('Приглашать можно администратора школы или учителя')
+        if role != 'school_admin':
+            raise InputError('Приглашать можно только администратора организации')
         sid = require_int(payload.get('school_id'), 'Школа', 1, 2**31)
         full_name = require_text(payload.get('full_name'), 'ФИО', 120)
-        if actor.get('role') != 'superadmin' and (actor.get('role') != 'school_admin' or role != 'teacher'
-                                                  or sid != actor.get('school_id')):
-            raise Forbidden('Администратор школы может приглашать только учителей своей школы')
+        if actor.get('role') != 'superadmin' and (actor.get('role') != 'school_admin' or sid != actor.get('school_id')):
+            raise Forbidden('Приглашать можно только в свою организацию')
         token = 'inv_' + secrets.token_urlsafe(24)
         now = now_utc()
         with self.connect() as db:
@@ -2238,7 +2052,7 @@ class Store:
     def submit_application(self, payload, ip=''):
         if payload.get('website'):  # honeypot field, invisible to humans
             return {'ok': True}
-        school_name = require_text(payload.get('school_name'), 'Название школы', 120)
+        school_name = require_text(payload.get('school_name'), 'Название организации', 120)
         contact = require_text(payload.get('contact_name'), 'Контактное лицо', 120)
         city = require_text(payload.get('city', ''), 'Город', 80, allow_empty=True)
         phone = require_text(payload.get('phone', ''), 'Телефон', 20, allow_empty=True)
@@ -2250,7 +2064,7 @@ class Store:
         if email and not EMAIL_RE.fullmatch(email):
             raise InputError('Некорректный e-mail')
         estimate = payload.get('students_estimate')
-        estimate = None if estimate in (None, '') else require_int(estimate, 'Количество учеников', 1, 20000)
+        estimate = None if estimate in (None, '') else require_int(estimate, 'Количество сотрудников', 1, 20000)
         message = require_text(payload.get('message', ''), 'Комментарий', 1000, allow_empty=True)
         with self.connect() as db:
             if db.execute("SELECT COUNT(*) FROM applications WHERE status='new'").fetchone()[0] >= 500:
@@ -2289,381 +2103,8 @@ class Store:
             self._audit(db, actor, school['id'], 'application.approve', name)
         return {'school': school, 'invite': invite, 'contact': {k: app[k] for k in ('contact_name', 'phone', 'email')}}
 
-    # ------------------------------------------------------------------ bulk import
-    def import_students(self, sid, rows, actor=None, dry_run=True, consent=False):
-        """rows: parsed table rows [{'row', 'code', 'full_name', 'class'}].
-        Existing code -> update name/class; new -> create (code generated if empty); classes auto-created."""
-        if not dry_run and consent is not True:
-            raise InputError('Подтвердите, что согласия родителей на обработку фото получены')
-        with self.connect() as db:
-            self._school(db, sid)
-            classes = {r['name']: r['id'] for r in db.execute("SELECT id,name FROM classes WHERE school_id=? AND kind='class'", (sid,))}
-            staff_groups = {r['name'] for r in db.execute("SELECT name FROM classes WHERE school_id=? AND kind='staff'", (sid,))}
-            students = {r['code']: dict(r) for r in db.execute('SELECT id,code,full_name,class_id FROM students WHERE school_id=?', (sid,))}
-            staff_codes = {r['code'] for r in db.execute("SELECT s.code FROM students s JOIN classes c ON c.id=s.class_id "
-                                                         "WHERE s.school_id=? AND c.kind='staff'", (sid,))}
-            used_codes = set(students)
-            seq = db.execute('SELECT COUNT(*) FROM students WHERE school_id=?', (sid,)).fetchone()[0]
-        plan, errors, seen = [], [], set()
-        for r in rows:
-            if r['class'] in staff_groups:
-                errors.append({'row': r['row'], 'error': f'«{r["class"]}» — служебная группа сотрудников, не класс'})
-        rows = [r for r in rows if r['class'] not in staff_groups]
-        new_classes = sorted({r['class'] for r in rows if r['class'] not in classes})
-        for r in rows:
-            code = r['code']
-            if code is not None and not CODE_RE.fullmatch(code):
-                errors.append({'row': r['row'], 'error': f'код «{code[:30]}»: только латиница, цифры, _ - .'})
-                continue
-            if code in staff_codes:
-                errors.append({'row': r['row'], 'error': f'код {code} принадлежит сотруднику'})
-                continue
-            if not code:
-                while True:
-                    seq += 1
-                    code = f'S{sid}-{seq:05d}'
-                    if code not in used_codes:
-                        break
-            if code in seen:
-                errors.append({'row': r['row'], 'error': f'код {code} повторяется в файле'})
-                continue
-            seen.add(code)
-            used_codes.add(code)
-            current = students.get(code)
-            if current is None:
-                action = 'create'
-            elif current['full_name'] == r['full_name'] and classes.get(r['class']) == current['class_id']:
-                action = 'same'
-            else:
-                action = 'update'
-            plan.append({**r, 'code': code, 'action': action})
-        summary = {'create': sum(p['action'] == 'create' for p in plan), 'update': sum(p['action'] == 'update' for p in plan),
-                   'same': sum(p['action'] == 'same' for p in plan), 'new_classes': new_classes, 'errors': errors,
-                   'preview': plan[:100], 'total': len(plan)}
-        if dry_run:
-            return summary
-        with self.connect() as db:
-            for name in new_classes:
-                classes[name] = db.execute('INSERT INTO classes(school_id,name,created_at) VALUES(?,?,?)',
-                                           (sid, name, iso(now_utc()))).lastrowid
-            for p in plan:
-                if p['action'] == 'create':
-                    db.execute('INSERT INTO students(school_id,class_id,code,full_name,consent_at,created_at) VALUES(?,?,?,?,?,?)',
-                               (sid, classes[p['class']], p['code'], p['full_name'], iso(now_utc()), iso(now_utc())))
-                elif p['action'] == 'update':
-                    db.execute('UPDATE students SET full_name=?, class_id=? WHERE school_id=? AND code=?',
-                               (p['full_name'], classes[p['class']], sid, p['code']))
-            self._audit(db, actor, sid, 'student.import',
-                        f"create={summary['create']} update={summary['update']} classes={len(new_classes)}")
-        summary['applied'] = True
-        return summary
-
-    def import_photos(self, sid, entries, actor=None):
-        """entries: iterable of (student_code, bytes|None, member_name). Never aborts on one bad file."""
-        with self.connect() as db:
-            self._school(db, sid)
-            by_code = {r['code']: r['id'] for r in db.execute('SELECT id,code FROM students WHERE school_id=?', (sid,))}
-            known = {r['sha256'] for r in db.execute('SELECT sha256 FROM photos WHERE school_id=?', (sid,))}
-        result = {'added': 0, 'duplicates': 0, 'unknown_code': [], 'rejected': []}
-        for code, data, name in entries:
-            if data is None:
-                result['rejected'].append(f'{name}: больше 3 МБ')
-                continue
-            if code not in by_code:
-                result['unknown_code'].append(name)
-                continue
-            if sha256_hex(data) in known:
-                result['duplicates'] += 1
-                continue
-            try:
-                self.add_photo(sid, by_code[code], data, None)
-                known.add(sha256_hex(data))
-                result['added'] += 1
-            except InputError as exc:
-                result['rejected'].append(f'{name}: {exc}')
-        with self.connect() as db:
-            self._audit(db, actor, sid, 'photo.import', f"added={result['added']} rejected={len(result['rejected'])}")
-        result['unknown_code'] = result['unknown_code'][:50]
-        result['rejected'] = result['rejected'][:50]
-        return result
-
-    # ------------------------------------------------------------------ bulk edits
-    def bulk_students(self, sid, payload, actor=None):
-        ids = payload.get('student_ids')
-        if not isinstance(ids, list) or not ids or len(ids) > 2000:
-            raise InputError('Выберите учеников')
-        ids = [require_int(i, 'student_id', 1, 2**31) for i in ids]
-        action = payload.get('action')
-        if action == 'move':
-            cid = require_int(payload.get('class_id'), 'Класс', 1, 2**31)
-            with self.connect() as db:
-                self._class(db, sid, cid)
-                n = db.execute(f'UPDATE students SET class_id=? WHERE school_id=? AND id IN ({",".join("?" * len(ids))}) '
-                               "AND class_id IN (SELECT id FROM classes WHERE kind='class')", (cid, sid, *ids)).rowcount
-                self._audit(db, actor, sid, 'student.bulk_move', f'{n} -> class {cid}')
-            return {'moved': n}
-        if action == 'delete':
-            n = 0
-            for stid in ids:
-                try:
-                    self.delete_student(sid, stid, actor)
-                    n += 1
-                except NotFound:
-                    pass
-            return {'deleted': n}
-        raise InputError('action: move или delete')
-
-    def copy_schedule_day(self, sid, payload, actor=None):
-        """Copy one weekday of a class to other weekdays (replacing them) - typical 'same bells every day' setup."""
-        cid = require_int(payload.get('class_id'), 'Класс', 1, 2**31)
-        src = require_int(payload.get('from_weekday'), 'День-образец', 1, 7)
-        targets = payload.get('to_weekdays')
-        if not isinstance(targets, list) or not targets:
-            raise InputError('Выберите дни для копирования')
-        targets = sorted({require_int(t, 'День', 1, 7) for t in targets} - {src})
-        with self.connect() as db:
-            self._class(db, sid, cid)
-            lessons = db.execute('SELECT start_time,end_time,subject,teacher,camera_id FROM lessons WHERE school_id=? AND class_id=? '
-                                 'AND weekday=?', (sid, cid, src)).fetchall()
-            if not lessons:
-                raise InputError('В выбранном дне нет уроков')
-            for wd in targets:
-                db.execute('DELETE FROM lessons WHERE school_id=? AND class_id=? AND weekday=?', (sid, cid, wd))
-                for l in lessons:
-                    db.execute('INSERT INTO lessons(school_id,class_id,weekday,start_time,end_time,subject,teacher,camera_id,created_at) '
-                               'VALUES(?,?,?,?,?,?,?,?,?)', (sid, cid, wd, l['start_time'], l['end_time'], l['subject'],
-                                                             l['teacher'], l['camera_id'], iso(now_utc())))
-            self._audit(db, actor, sid, 'lesson.copy_day', f'class={cid} {src} -> {targets}')
-        return {'copied_to': targets, 'lessons': len(lessons)}
-
-    # ------------------------------------------------------------------ schedule without manual entry
-    DEFAULT_BELLS = (('08:00', '08:45'), ('08:50', '09:35'), ('09:45', '10:30'), ('10:45', '11:30'),
-                     ('11:35', '12:20'), ('12:25', '13:10'), ('13:15', '14:00'))
-    CLASS_IN_TEXT = re.compile(r'(?<!\d)(\d{1,2})\s*[-–]?\s*["«]?([A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ])["»]?(?![A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ])')
-
-    @staticmethod
-    def _bells(school):
-        out = []
-        for part in (school['bells'] or '').split(','):
-            a, _, b = part.partition('-')
-            if HHMM_RE.fullmatch(a) and HHMM_RE.fullmatch(b):
-                out.append((a, b))
-        return out or list(Store.DEFAULT_BELLS)
-
-    def get_bells(self, sid):
-        with self.connect() as db:
-            school = self._school(db, sid)
-        return {'bells': [{'start': a, 'end': b} for a, b in self._bells(school)], 'custom': bool(school['bells'])}
-
-    def set_bells(self, sid, payload, actor=None):
-        items = payload.get('bells')
-        if not isinstance(items, list) or not 1 <= len(items) <= schedule_import.MAX_PERIODS:
-            raise InputError(f'Звонки: от 1 до {schedule_import.MAX_PERIODS} уроков')
-        parts, prev_end = [], None
-        for i, it in enumerate(items, start=1):
-            it = it if isinstance(it, dict) else {}
-            a, b = require_hhmm(it.get('start'), f'Урок {i}: начало'), require_hhmm(it.get('end'), f'Урок {i}: конец')
-            if b <= a:
-                raise InputError(f'Урок {i}: конец должен быть позже начала')
-            if prev_end and a < prev_end:
-                raise InputError(f'Урок {i} начинается раньше, чем заканчивается урок {i - 1}')
-            prev_end = b
-            parts.append(f'{a}-{b}')
-        with self.connect() as db:
-            self._school(db, sid)
-            db.execute('UPDATE schools SET bells=? WHERE id=?', (','.join(parts), sid))
-            self._audit(db, actor, sid, 'bells.update', ','.join(parts))
-        return self.get_bells(sid)
-
-    def _schedule_context(self, db, sid):
-        """Classes by normalized name, and the classroom camera to use for a room / for a class."""
-        key = schedule_import.class_key
-        classes = {}
-        for r in db.execute("SELECT id,name FROM classes WHERE school_id=? AND kind='class' ORDER BY name", (sid,)):
-            classes.setdefault(key(r['name']), dict(r))
-        cameras = {r['id']: dict(r) for r in db.execute("SELECT id,name,room FROM cameras WHERE school_id=? AND kind='classroom' "
-                                                        'ORDER BY id', (sid,))}
-        by_room, by_class = {}, {}
-        for c in cameras.values():
-            rk = schedule_import.room_key(c['room'])
-            if rk:
-                by_room.setdefault(rk, c['id'])
-            for text in (c['room'], c['name']):
-                for m in self.CLASS_IN_TEXT.finditer(text or ''):
-                    by_class.setdefault(key(m.group(1) + m.group(2)), c['id'])
-        totals = dict(db.execute('SELECT class_id,COUNT(*) FROM lessons WHERE school_id=? GROUP BY class_id', (sid,)).fetchall())
-        usual = {}  # the camera a class already has for at least half of its lessons = its home room
-        for r in db.execute('SELECT class_id,camera_id,COUNT(*) AS n FROM lessons WHERE school_id=? AND camera_id IS NOT NULL '
-                            'GROUP BY class_id,camera_id ORDER BY n DESC', (sid,)):
-            if r['class_id'] not in usual and r['n'] * 2 >= totals.get(r['class_id'], 0):
-                usual[r['class_id']] = r['camera_id']
-        return {'classes': classes, 'cameras': cameras, 'by_room': by_room, 'by_class': by_class, 'usual': usual}
-
-    @staticmethod
-    def _home_camera(ctx, cls):
-        return ctx['by_class'].get(schedule_import.class_key(cls['name'])) or ctx['usual'].get(cls['id'])
-
-    def _write_week(self, db, sid, plan):
-        """plan: {class_id: [lesson dicts]} - each listed class gets exactly these lessons (its old week is replaced)."""
-        created = iso(now_utc())
-        for cid, items in plan.items():
-            db.execute('DELETE FROM lessons WHERE school_id=? AND class_id=?', (sid, cid))
-            db.executemany('INSERT INTO lessons(school_id,class_id,weekday,start_time,end_time,subject,teacher,camera_id,created_at) '
-                           'VALUES(?,?,?,?,?,?,?,?,?)', [(sid, cid, l['weekday'], l['start'], l['end'], l['subject'], l['teacher'],
-                                                         l['camera_id'], created) for l in items])
-
-    def _schedule_summary(self, ctx, plan):
-        names = {c['id']: c['name'] for c in ctx['classes'].values()}
-        classes = []
-        for cid, items in sorted(plan.items(), key=lambda kv: names.get(kv[0], '')):
-            cams = sorted({ctx['cameras'][l['camera_id']]['name'] for l in items if l['camera_id'] in ctx['cameras']})
-            classes.append({'id': cid, 'name': names.get(cid, '?'), 'lessons': len(items), 'days': len({l['weekday'] for l in items}),
-                            'without_camera': sum(l['camera_id'] is None for l in items), 'cameras': cams})
-        preview = [{'class': names.get(cid, '?'), 'weekday': l['weekday'], 'start': l['start'], 'end': l['end'],
-                    'subject': l['subject'], 'teacher': l['teacher'],
-                    'camera': ctx['cameras'][l['camera_id']]['name'] if l['camera_id'] in ctx['cameras'] else ''}
-                   for cid, items in sorted(plan.items(), key=lambda kv: names.get(kv[0], '')) for l in items]
-        return {'classes': classes, 'total': len(preview), 'without_camera': sum(c['without_camera'] for c in classes),
-                'preview': preview[:60]}
-
-    def import_schedule(self, sid, lessons, actor=None, dry_run=True):
-        """lessons: parsed by schedule_import. Lesson numbers without times take the school's bells; each class found
-        in the file gets its whole week replaced; classes not in the file stay untouched."""
-        with self.connect() as db:
-            school = self._school(db, sid)
-            ctx = self._schedule_context(db, sid)
-        bells = self._bells(school)
-        slots, errors, unknown, used_bells = {}, [], {}, False
-        for l in lessons:
-            cls = ctx['classes'].get(schedule_import.class_key(l['class']))
-            if cls is None:
-                unknown[l['class']] = unknown.get(l['class'], 0) + 1
-                continue
-            start, end = l['start'], l['end']
-            if not (start and end):
-                if l['period'] and l['period'] <= len(bells):
-                    start, end = bells[l['period'] - 1]
-                    used_bells = True
-                else:
-                    errors.append({'row': l['row'], 'error': f"{l['class']}: урок №{l['period']} — нет такого урока в звонках"})
-                    continue
-            if end <= start:
-                errors.append({'row': l['row'], 'error': f"{l['class']}: конец урока {end} раньше начала {start}"})
-                continue
-            camera_id = ctx['by_room'].get(schedule_import.room_key(l['room'])) if l['room'] else None
-            camera_id = camera_id or self._home_camera(ctx, cls)
-            slot = slots.setdefault(cls['id'], {}).get((l['weekday'], start, end))
-            if slot:  # the class is split into groups for this lesson: one lesson with both subjects
-                if l['subject'] not in slot['subject'].split(' / '):
-                    slot['subject'] = (slot['subject'] + ' / ' + l['subject'])[:80]
-                if l['teacher'] and l['teacher'] not in slot['teacher']:
-                    slot['teacher'] = ', '.join(x for x in (slot['teacher'], l['teacher']) if x)[:120]
-                slot['camera_id'] = slot['camera_id'] or camera_id
-                continue
-            slots[cls['id']][(l['weekday'], start, end)] = {'row': l['row'], 'weekday': l['weekday'], 'start': start, 'end': end,
-                                                            'subject': l['subject'] or 'Урок', 'teacher': l['teacher'],
-                                                            'camera_id': camera_id}
-        plan = {}
-        for cid, by_slot in slots.items():
-            items = []
-            for les in sorted(by_slot.values(), key=lambda x: (x['weekday'], x['start'])):
-                prev = items[-1] if items else None
-                if prev and prev['weekday'] == les['weekday'] and les['start'] < prev['end']:
-                    errors.append({'row': les['row'], 'error': f"урок {les['start']}–{les['end']} пересекается с "
-                                                               f"«{prev['subject']}» {prev['start']}–{prev['end']}"})
-                    continue
-                items.append(les)
-            plan[cid] = items
-        summary = self._schedule_summary(ctx, plan)
-        summary.update({'unknown_classes': [{'name': k, 'lessons': v} for k, v in sorted(unknown.items())],
-                        'errors': errors, 'used_bells': used_bells, 'bells': [{'start': a, 'end': b} for a, b in bells]})
-        if dry_run or not plan:
-            return summary
-        with self.connect() as db:
-            self._write_week(db, sid, plan)
-            self._audit(db, actor, sid, 'lesson.import', f"classes={len(plan)} lessons={summary['total']}")
-        summary['applied'] = True
-        return summary
-
-    def generate_schedule(self, sid, payload, actor=None, dry_run=True):
-        """'Урок 1..N' every chosen weekday for the chosen classes at the school's bell times, camera matched to the class."""
-        weekdays = payload.get('weekdays')
-        if not isinstance(weekdays, list) or not weekdays:
-            raise InputError('Выберите учебные дни')
-        weekdays = sorted({require_int(d, 'День', 1, 7) for d in weekdays})
-        with self.connect() as db:
-            school = self._school(db, sid)
-            ctx = self._schedule_context(db, sid)
-        bells = self._bells(school)
-        per_day = require_int(payload.get('lessons_per_day'), 'Уроков в день', 1, len(bells))
-        wanted = payload.get('class_ids', 'all')
-        by_id = {c['id']: c for c in ctx['classes'].values()}
-        if wanted == 'all':
-            chosen = list(by_id.values())
-        elif isinstance(wanted, list) and wanted:
-            ids = {require_int(c, 'Класс', 1, 2**31) for c in wanted}
-            missing = ids - set(by_id)
-            if missing:
-                raise NotFound('Класс не найден')
-            chosen = [by_id[i] for i in sorted(ids)]
-        else:
-            raise InputError('Выберите классы')
-        if not chosen:
-            raise InputError('В школе ещё нет классов — сначала импортируйте учеников')
-        plan = {}
-        for cls in chosen:
-            cam = self._home_camera(ctx, cls)
-            plan[cls['id']] = [{'weekday': d, 'start': a, 'end': b, 'subject': f'Урок {n}', 'teacher': '', 'camera_id': cam}
-                               for d in weekdays for n, (a, b) in enumerate(bells[:per_day], start=1)]
-        summary = self._schedule_summary(ctx, plan)
-        summary['bells'] = [{'start': a, 'end': b} for a, b in bells[:per_day]]
-        if dry_run:
-            return summary
-        with self.connect() as db:
-            self._write_week(db, sid, plan)
-            self._audit(db, actor, sid, 'lesson.generate', f'classes={len(plan)} days={weekdays} per_day={per_day}')
-        summary['applied'] = True
-        return summary
-
-    def export_schedule(self, sid):
-        """The whole school's week in the same columns the import reads (edit in Excel -> upload back)."""
-        header = ['класс', 'день', 'урок', 'время', 'предмет', 'учитель', 'кабинет']
-        lessons = sorted(self.list_lessons(sid), key=lambda l: (l['class_name'], l['weekday'], l['start_time']))
-        rows, counter = [], {}
-        for l in lessons:
-            n = counter[(l['class_id'], l['weekday'])] = counter.get((l['class_id'], l['weekday']), 0) + 1
-            rows.append([l['class_name'], schedule_import.DAY_SHORT[l['weekday']], n, f"{l['start_time']}-{l['end_time']}",
-                         l['subject'], l['teacher'], l['room'] or ''])
-        return header, rows
-
-    # ------------------------------------------------------------------ export
     STATUS_LETTER = {'present': 'П', 'late': 'О', 'absent': 'Н', 'excused': 'У', 'not_seen': '?', 'no_data': '-',
                      'needs_review': '?', 'upcoming': '', 'in_progress': ''}
-    STATUS_TEXT = {'present': 'присутствует', 'late': 'опоздал', 'absent': 'отсутствует', 'excused': 'уважительная причина',
-                   'not_seen': 'не замечен', 'no_data': 'нет данных', 'needs_review': 'требует проверки',
-                   'upcoming': 'урок не начался', 'in_progress': 'идёт урок'}
-
-    def export_attendance(self, sid, date_from, date_to, class_id=None):
-        d1, d2 = parse_day(date_from), parse_day(date_to)
-        if d2 < d1 or (d2 - d1).days > 62:
-            raise InputError('Период: не более 62 дней, «с» не позже «по»')
-        class_ids = [class_id] if class_id else [c['id'] for c in self.list_classes(sid)]
-        rows = []
-        d = d1
-        while d <= d2:
-            for cid in class_ids:
-                grid = self.attendance(sid, cid, d.isoformat())
-                for n, lesson in enumerate(grid['lessons'], start=1):
-                    for r in grid['rows']:
-                        c = r['cells'][str(lesson['id'])]
-                        rows.append([d.isoformat(), grid['class']['name'], n, f"{lesson['start_time']}-{lesson['end_time']}",
-                                     lesson['subject'], r['student']['code'], r['student']['full_name'],
-                                     self.STATUS_LETTER.get(c['status'], ''), self.STATUS_TEXT.get(c['status'], c['status']),
-                                     {'manual': 'учитель', 'ai': 'камера', 'entry': 'вход/СКУД'}.get(c.get('source'), ''),
-                                     c.get('first_seen', '') and from_iso(c['first_seen']).astimezone(TZ).strftime('%H:%M')])
-            d += timedelta(days=1)
-        header = ['Дата', 'Класс', 'Урок №', 'Время', 'Предмет', 'Код ученика', 'Ученик', 'Отметка', 'Статус', 'Источник', 'Замечен в']
-        return header, rows
 
     # ------------------------------------------------------------------ settings
     def get_setting(self, key):
@@ -2686,19 +2127,6 @@ class Store:
                    'VALUES(?,?,?,?,?,?,?,?)', (sha256_hex(code), kind, sid, student_id, user_id, uses, iso(now), iso(now + ttl)))
         return code
 
-    def tg_parent_codes(self, sid, student_ids, actor=None):
-        """Personal deep-link codes (valid 30 days, up to 4 parents/guardians each)."""
-        out = []
-        with self.connect() as db:
-            for stid in student_ids:
-                st = self._student(db, sid, stid)
-                if self._is_staff(db, st):
-                    raise NotFound('Ученик не найден')
-                out.append({'student_id': stid, 'code': st['code'], 'full_name': st['full_name'],
-                            'tg_code': self._tg_code(db, 'parent', sid, student_id=stid, uses=4, ttl=TG_PARENT_TTL)})
-            self._audit(db, actor, sid, 'telegram.parent_links', f'{len(out)} student(s)')
-        return out
-
     def tg_staff_code(self, user, school_id=None):
         """Staff are bound to their school. A superadmin gets the platform channel instead: server health,
         subscriptions, new applications, updates — never a client's attendance data."""
@@ -2707,7 +2135,7 @@ class Store:
                 return self._tg_code(db, 'platform', None, user_id=user['id'])
             sid = user.get('school_id')
             if not sid:
-                raise InputError('Пользователь не привязан к школе')
+                raise InputError('Пользователь не привязан к организации')
             self._school(db, sid)
             return self._tg_code(db, 'staff', sid, user_id=user['id'])
 
@@ -2731,7 +2159,7 @@ class Store:
         return self.tg_platform_chats()
 
     def tg_client_admin_chats(self, sid):
-        """[(chat_id, lang)] of a client's school admins (subscription reminders go to them, not to teachers)."""
+        """[(chat_id, lang)] of a client's school admins (subscription reminders go to them)."""
         with self.connect() as db:
             rows = db.execute("SELECT l.chat_id, MAX(l.lang) AS lang FROM tg_links l JOIN users u ON u.id=l.user_id "
                               "WHERE l.active=1 AND l.kind='staff' AND l.school_id=? AND u.active=1 AND u.role='school_admin' "
@@ -2739,7 +2167,7 @@ class Store:
         return [(r['chat_id'], r['lang']) for r in rows]
 
     def tg_person_chats(self, sid, person_ids):
-        """{person_id: [(chat_id, lang)]}: an employee's own chats, a pupil's parents' chats."""
+        """{person_id: [(chat_id, lang)]}: an employee's own chats."""
         ids = [int(i) for i in person_ids]
         out = {i: [] for i in ids}
         if not ids:
@@ -2748,9 +2176,6 @@ class Store:
         with self.connect() as db:
             for r in db.execute(f'SELECT student_id, chat_id, lang FROM tg_people WHERE school_id=? AND active=1 AND student_id IN ({q})',
                                 (sid, *ids)):
-                out[r['student_id']].append((r['chat_id'], r['lang']))
-            for r in db.execute(f"SELECT student_id, chat_id, lang FROM tg_links WHERE school_id=? AND kind='parent' AND active=1 "
-                                f'AND student_id IN ({q})', (sid, *ids)):
                 out[r['student_id']].append((r['chat_id'], r['lang']))
         return out
 
@@ -2804,7 +2229,7 @@ class Store:
                 raise NotFound('expired')
             is_group = chat_type in ('group', 'supergroup')
             if (row['kind'] == 'group') != is_group:
-                raise InputError('wrong chat type')  # parent/staff links only in private chats (child data stays private)
+                raise InputError('wrong chat type')  # personal links only in private chats
             db.execute('UPDATE tg_codes SET uses_left=uses_left-1 WHERE code_hash=?', (sha256_hex(code),))
             now = iso(now_utc())
             if row['kind'] == 'platform':
@@ -2814,23 +2239,19 @@ class Store:
                 db.execute('INSERT INTO tg_platform(chat_id,user_id,lang,created_at) VALUES(?,?,?,?) '
                            'ON CONFLICT(chat_id) DO UPDATE SET active=1, user_id=excluded.user_id', (chat_id, row['user_id'], lang, now))
                 self._audit(db, {'username': f'telegram:{chat_id}'}, None, 'telegram.link_platform', user['full_name'])
-                return {'kind': 'platform', 'school': '', 'name': user['full_name'], 'cls': ''}
+                return {'kind': 'platform', 'school': '', 'name': user['full_name']}
             if row['kind'] == 'self':
                 st = db.execute('SELECT full_name FROM students WHERE id=?', (row['student_id'],)).fetchone()
                 db.execute("INSERT INTO tg_people(chat_id,school_id,student_id,via,lang,created_at) VALUES(?,?,?,'link',?,?) "
                            "ON CONFLICT(chat_id,student_id) DO UPDATE SET active=1, lang=excluded.lang",
                            (chat_id, row['school_id'], row['student_id'], lang, now))
                 self._audit(db, {'username': f'telegram:{chat_id}'}, row['school_id'], 'telegram.link_self', st['full_name'])
-                return {'kind': 'self', 'school': row['school_name'], 'name': st['full_name'], 'cls': ''}
+                return {'kind': 'self', 'school': row['school_name'], 'name': st['full_name']}
             db.execute('INSERT INTO tg_links(chat_id,chat_type,kind,school_id,student_id,user_id,lang,created_at) VALUES(?,?,?,?,?,?,?,?) '
                        'ON CONFLICT(chat_id,kind,school_id,student_id,user_id) DO UPDATE SET active=1, lang=excluded.lang',
                        (chat_id, chat_type, row['kind'], row['school_id'], row['student_id'], row['user_id'], lang, now))
-            info = {'kind': row['kind'], 'school': row['school_name'], 'name': '', 'cls': ''}
-            if row['student_id']:
-                st = db.execute('SELECT s.full_name, c.name FROM students s JOIN classes c ON c.id=s.class_id WHERE s.id=?',
-                                (row['student_id'],)).fetchone()
-                info.update(name=st['full_name'], cls=st['name'])
-            elif row['user_id']:
+            info = {'kind': row['kind'], 'school': row['school_name'], 'name': ''}
+            if row['user_id']:
                 info['name'] = db.execute('SELECT full_name FROM users WHERE id=?', (row['user_id'],)).fetchone()['full_name']
             self._audit(db, {'username': f'telegram:{chat_id}'}, row['school_id'], f"telegram.link_{row['kind']}", info['name'])
         return info
@@ -2855,48 +2276,20 @@ class Store:
             for table in ('tg_links', 'tg_people', 'tg_platform'):
                 db.execute(f'UPDATE {table} SET lang=? WHERE chat_id=?', ('uz' if lang == 'uz' else 'ru', chat_id))
 
-    def tg_subscribers(self, sid):
-        with self.connect() as db:
-            parents = {r['student_id']: r['n'] for r in db.execute(
-                "SELECT student_id, COUNT(*) AS n FROM tg_links WHERE school_id=? AND kind='parent' AND active=1 GROUP BY student_id", (sid,))}
-            staff = db.execute("SELECT COUNT(*) FROM tg_links WHERE school_id=? AND kind IN ('staff','group') AND active=1", (sid,)).fetchone()[0]
-        return {'parents': parents, 'staff_chats': staff}
-
-    def tg_unsubscribe_student(self, sid, stid, actor=None):
-        with self.connect() as db:
-            self._student(db, sid, stid)
-            n = db.execute("UPDATE tg_links SET active=0 WHERE school_id=? AND student_id=? AND kind='parent'", (sid, stid)).rowcount
-            db.execute("DELETE FROM tg_codes WHERE school_id=? AND student_id=?", (sid, stid))
-            self._audit(db, actor, sid, 'telegram.unsubscribe_student', str(stid))
-        return {'unsubscribed': n}
-
-    def _day_status(self, grid, student_id):
-        cells = next((r['cells'] for r in grid['rows'] if r['student']['id'] == student_id), {})
-        order = [str(l['id']) for l in grid['lessons']]
-        seen = [cells[k]['status'] for k in order if cells[k]['status'] in ('present', 'late')]
-        if seen:
-            return seen[0]
-        done = [cells[k]['status'] for k in order if cells[k]['status'] not in ('upcoming',)]
-        return done[-1] if done else 'upcoming'
+    # ------------------------------------------------------------------ telegram: what to send
 
     def tg_status_lines(self, chat_id):
+        today, lines = local_today(), []
         with self.connect() as db:
-            links = [dict(r) for r in db.execute('SELECT * FROM tg_links WHERE chat_id=? AND active=1', (chat_id,))]
-        lines, today = [], local_today()
-        for link in links:
-            if link['kind'] == 'parent':
-                with self.connect() as db:
-                    st = db.execute('SELECT id, full_name, class_id FROM students WHERE id=?', (link['student_id'],)).fetchone()
-                grid = self.attendance(link['school_id'], st['class_id'], today)
-                lines.append((st['full_name'], self._day_status(grid, st['id'])))
-            else:
-                o = self.overview(link['school_id'], today)
-                lines.append((o['school']['name'], f"{o['stats']['seen_today']}/{o['stats']['students']}"))
-        with self.connect() as db:
+            links = [r['school_id'] for r in db.execute("SELECT DISTINCT school_id FROM tg_links WHERE chat_id=? AND active=1 "
+                                                        "AND kind IN ('staff','group')", (chat_id,))]
             people = [dict(r) for r in db.execute('SELECT school_id, student_id FROM tg_people WHERE chat_id=? AND active=1', (chat_id,))]
+        for sid in links:
+            sheet = self.staff_attendance(sid, today)
+            came = sum(1 for r in sheet['rows'] if r['status'] in ('present', 'late'))
+            lines.append((self.get_school(sid)['name'], f"{came}/{len(sheet['rows'])}"))
         for p in people:  # an employee asks about themselves
-            sheet = self.staff_attendance(p['school_id'], today)
-            row = next((r for r in sheet['rows'] if r['person']['id'] == p['student_id']), None)
+            row = next((r for r in self.staff_attendance(p['school_id'], today)['rows'] if r['person']['id'] == p['student_id']), None)
             if row:
                 name = row['person']['full_name']
                 if row['first_seen']:
@@ -2904,77 +2297,34 @@ class Store:
                 lines.append((name, row['status']))
         return lines
 
-    # ------------------------------------------------------------------ telegram: what to send
     def tg_pending_notifications(self, now=None):
-        """[(chat_id, lang, template_key, fields)] for today; caller de-duplicates via tg_mark_sent."""
+        """[(chat_id, lang, template_key, fields)]: gate cameras that went blind during the working day, once a day each.
+        The caller de-duplicates via tg_mark_sent."""
         now = now or now_utc()
-        day = now.astimezone(TZ).date().isoformat()
-        horizon = now - TG_NOTIFY_WINDOW
-        out = []
+        local = now.astimezone(TZ)
+        day = local.date().isoformat()
         with self.connect() as db:
-            schools = {r['id']: dict(r) for r in db.execute('SELECT * FROM schools')}
-            links = [dict(r) for r in db.execute('SELECT l.*, s.class_id, s.full_name FROM tg_links l LEFT JOIN students s ON s.id=l.student_id '
-                                                 'WHERE l.active=1')]
-            sent = {r['key'] for r in db.execute('SELECT key FROM tg_sent WHERE key LIKE ?', (f'%{day}%',))}
-        today = now.astimezone(TZ).date()
-        silent = {sid for sid, s in schools.items() if subscription(s, today)['read_only']}  # blocked/suspended clients
-        links = [l for l in links if l['school_id'] not in silent]
-        by_class = {}
-        for link in links:
-            if link['kind'] == 'parent' and schools[link['school_id']]['notify_mode'] != 'off':
-                by_class.setdefault((link['school_id'], link['class_id']), []).append(link)
-        for (sid, cid), plinks in by_class.items():
-            grid = self.attendance(sid, cid, day, now=now)
-            lessons = grid['lessons']
-            only_late = schools[sid]['notify_mode'] == 'late'  # no "arrived on time" messages: parents hear only about problems
-            for link in plinks:
-                row = next((r for r in grid['rows'] if r['student']['id'] == link['student_id']), None)
-                if row is None:
-                    continue
-                name, chat, lang = link['full_name'], link['chat_id'], link['lang']
-                present_before = False
-                for n, lesson in enumerate(lessons, start=1):
-                    c = row['cells'][str(lesson['id'])]
-                    title = f"{n}. {lesson['subject']}"
-                    slot = f"{lesson['start_time']}–{lesson['end_time']}"
-                    end = datetime.combine(datetime.fromisoformat(day).date(), datetime.strptime(lesson['end_time'], '%H:%M').time(), TZ)
-                    if c['status'] in ('present', 'late'):
-                        if only_late and c['status'] == 'present' and not present_before:
-                            present_before = True
-                            continue
-                        if not present_before and c.get('first_seen') and from_iso(c['first_seen']) >= horizon:
-                            key = f"arr:{link['student_id']}:{day}"
-                            fields = {'name': name, 'lesson': title, 'time': from_iso(c['first_seen']).astimezone(TZ).strftime('%H:%M')}
-                            out.append((chat, lang, 'arrived' if c['status'] == 'present' else 'late', {**fields, '_dedupe': key}))
-                        present_before = True
-                    elif c['status'] == 'absent' and end >= horizon:
-                        if present_before:
-                            key = f"abs:{link['student_id']}:{lesson['id']}:{day}"
-                            out.append((chat, lang, 'absent_after', {'name': name, 'lesson': title, 'slot': slot, '_dedupe': key}))
-                        else:
-                            key = f"absday:{link['student_id']}:{day}"
-                            out.append((chat, lang, 'absent_first', {'name': name, 'lesson': title, 'slot': slot, '_dedupe': key}))
-        # cameras that went blind during a running lesson -> school staff and groups
-        staff = {}
-        for link in links:
-            if link['kind'] in ('staff', 'group'):
-                staff.setdefault(link['school_id'], []).append(link)
+            schools = [dict(r) for r in db.execute('SELECT * FROM schools')]
+            chats = {}
+            for r in db.execute("SELECT school_id,chat_id,lang FROM tg_links WHERE active=1 AND kind IN ('staff','group')"):
+                chats.setdefault(r['school_id'], []).append((r['chat_id'], r['lang']))
+            sent = {r['key'] for r in db.execute('SELECT key FROM tg_sent WHERE key LIKE ?', (f'cam:%{day}%',))}
+        out = []
         cutoff = now - timedelta(seconds=CAMERA_ONLINE_SECONDS + 120)
-        for sid, slinks in staff.items():
-            o = self.overview(sid, day, now=now)
-            cams = {c['id']: c for c in o['cameras']}
-            for l in o['lessons']:
-                cam = cams.get(l['camera_id'])
-                start = datetime.combine(datetime.fromisoformat(day).date(), datetime.strptime(l['start_time'], '%H:%M').time(), TZ)
-                if l['state'] != 'in_progress' or cam is None or now - start < timedelta(minutes=5):
+        for school in schools:
+            sid = school['id']
+            if sid not in chats or subscription(school, local.date())['read_only'] or str(local.isoweekday()) not in school['staff_workdays'].split(','):
+                continue
+            if not school['staff_start'] <= local.strftime('%H:%M') <= school['staff_end']:
+                continue
+            for cam in self.list_cameras(sid):
+                # a camera that never worked is an unfinished setup, not an outage
+                if cam['kind'] == 'observe' or not cam['enabled'] or not cam['last_seen_at']:
                     continue
-                if cam['last_seen_at'] and from_iso(cam['last_seen_at']) >= cutoff and cam['last_ok']:
+                if from_iso(cam['last_seen_at']) >= cutoff and cam['last_ok']:
                     continue
-                key = f"cam:{l['id']}:{day}"
-                for link in slinks:
-                    out.append((link['chat_id'], link['lang'], 'camera_down', {'camera': cam['name'], 'cls': l['class_name'],
-                                                                               'lesson': l['subject'], 'slot': f"{l['start_time']}–{l['end_time']}",
-                                                                               '_dedupe': key}))
+                key = f"cam:{cam['id']}:{day}"
+                out += [(chat, lang, 'camera_down', {'camera': cam['name'], '_dedupe': key}) for chat, lang in chats[sid]]
         return [item for item in out if f"{item[3]['_dedupe']}:{item[0]}" not in sent]
 
     STAFF_DIGEST_DELAY = timedelta(minutes=20)  # after "start + grace": late people have had time to show up on camera
@@ -3042,9 +2392,9 @@ class Store:
         with self.connect() as db:
             db.execute('DELETE FROM tg_sent WHERE key=?', (key,))
 
-    # ------------------------------------------------------------------ self-learning from classroom cameras
+    # ------------------------------------------------------------------ self-learning from cameras
     def add_auto_photo(self, sid, code, data: bytes):
-        """Head crop of a confidently recognised child, sent by the AI worker. Rotating, at most one per day."""
+        """Head crop of a confidently recognised person, sent by the AI worker. Rotating, at most one per day."""
         code = require_code(code, 'code')
         today = datetime.now(TZ).date().isoformat()
         with self.connect() as db:
@@ -3053,7 +2403,7 @@ class Store:
                 return {'stored': False, 'reason': 'disabled'}
             st = db.execute('SELECT id FROM students WHERE school_id=? AND code=?', (sid, code)).fetchone()
             if st is None:
-                raise NotFound('Ученик не найден')
+                raise NotFound('Сотрудник не найден')
             autos = db.execute("SELECT id, file_name, created_at FROM photos WHERE student_id=? AND source='auto' ORDER BY id",
                                (st['id'],)).fetchall()
             if any(from_iso(a['created_at']).astimezone(TZ).date().isoformat() == today for a in autos):
@@ -3062,28 +2412,3 @@ class Store:
             self.delete_photo(sid, autos[0]['id'])
         res = self.add_photo(sid, st['id'], data, {'username': 'ai-worker'}, source='auto')
         return {'stored': True, 'id': res['id']}
-
-    # ------------------------------------------------------------------ daily summaries
-    def save_summary(self, sid, day, text, source):
-        with self.connect() as db:
-            db.execute('INSERT INTO summaries(school_id,day,text,source,created_at) VALUES(?,?,?,?,?) '
-                       'ON CONFLICT(school_id,day) DO UPDATE SET text=excluded.text, source=excluded.source, created_at=excluded.created_at',
-                       (sid, day, text, source, iso(now_utc())))
-
-    def get_summary(self, sid, day):
-        parse_day(day)
-        with self.connect() as db:
-            row = db.execute('SELECT day,text,source,created_at FROM summaries WHERE school_id=? AND day=?', (sid, day)).fetchone()
-        return dict(row) if row else None
-
-    def tg_staff_chats(self):
-        """{school_id: [(chat_id, lang), ...]} of active staff/group subscriptions."""
-        out = {}
-        with self.connect() as db:
-            for r in db.execute("SELECT school_id, chat_id, lang FROM tg_links WHERE active=1 AND kind IN ('staff','group')"):
-                out.setdefault(r['school_id'], []).append((r['chat_id'], r['lang']))
-        return out
-
-    def tg_was_sent(self, key):
-        with self.connect() as db:
-            return db.execute('SELECT 1 FROM tg_sent WHERE key=?', (key,)).fetchone() is not None

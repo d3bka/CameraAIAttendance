@@ -86,13 +86,13 @@ def cmd_worker_config(args):
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
-    print(f"Школа: {school['name']}")
+    print(f"Клиент: {school['name']}")
     print(f'Конфиг: {out}  (в .gitignore; содержит токен — не пересылайте его)')
     if cameras:
         print('Камеры из панели воркер возьмёт сам. RTSP-адреса в конфиге нужны только для камер без источника в панели.')
     else:
-        print('Камер пока нет: запустите воркер, затем в панели «Камеры и AI» → регистратор → «Каналы» → «Добавить».')
-    print('Скопируйте этот файл на компьютер AI в школе (папка data) и запустите:')
+        print('Камер пока нет: запустите воркер, затем в кабинете «Камеры» → «Добавить камеры».')
+    print('Скопируйте этот файл на компьютер с AI (папка data) и запустите:')
     print(f'  .venv\\Scripts\\python face_worker.py --config "{out}"')
     print('  или автозапуск: powershell -ExecutionPolicy Bypass -File scripts\\install_autostart.ps1')
 
@@ -193,7 +193,7 @@ def cmd_import_staff(args):
     if not people:
         raise SystemExit('Нет строк для импорта (проверьте --rows)')
     existing = {s['code']: s for s in store.list_staff(args.school_id)}
-    print(f"Школа: {school['name']}. Строк к импорту: {len(people)}")
+    print(f"Клиент: {school['name']}. Строк к импорту: {len(people)}")
     if not args.apply:
         for p in people:
             action = 'обновить' if p['code'] in existing else 'создать'
@@ -240,7 +240,7 @@ def _png(width, height, rows):
 
 
 def synthetic_avatar(seed: str, size=128):
-    """Cartoon placeholder (NOT a real face). Lets the UI be tested without photos of real children."""
+    """Cartoon placeholder (NOT a real face). Lets the UI be tested without photos of real people."""
     h = hashlib.sha256(seed.encode()).digest()
     bg = (60 + h[0] % 120, 80 + h[1] % 120, 110 + h[2] % 120)
     skin = [(241, 205, 170), (224, 180, 140), (198, 150, 110), (160, 115, 85)][h[3] % 4]
@@ -270,149 +270,94 @@ def synthetic_avatar(seed: str, size=128):
 
 
 # ----------------------------------------------------------------------------- demo seed
-FIRST = ['Азиз', 'Мадина', 'Тимур', 'Севара', 'Жасур', 'Нилуфар', 'Бобур', 'Дилноза', 'Рустам', 'Камила',
-         'Шерзод', 'Малика', 'Отабек', 'Зарина', 'Санжар', 'Лола', 'Фаррух', 'Гулнора', 'Акмаль', 'Сабина']
-LAST = ['Каримов', 'Юсупова', 'Рахимов', 'Алиева', 'Назаров', 'Хасанова', 'Турсунов', 'Абдуллаева', 'Исмоилов',
-        'Ахмедова', 'Сафаров', 'Мирзаева', 'Холматов', 'Усмонова', 'Эргашев']
-SUBJECTS = ['Математика', 'Родной язык', 'Английский язык', 'История', 'Физика', 'Биология', 'Литература',
-            'Информатика', 'География', 'Физкультура', 'Химия', 'Русский язык']
-BELLS = [('08:00', '08:45'), ('08:55', '09:40'), ('09:50', '10:35'), ('10:55', '11:40'), ('11:50', '12:35'), ('12:45', '13:30')]
+DEMO_STAFF = [('Каримов Азиз', 'Менеджер'), ('Юсупова Мадина', 'Бухгалтер'), ('Рахимов Тимур', 'Инженер'), ('Алиева Севара', 'HR'),
+              ('Назаров Жасур', 'Менеджер'), ('Хасанова Нилуфар', 'Юрист'), ('Турсунов Бобур', 'Инженер'), ('Абдуллаева Дилноза', 'Оператор'),
+              ('Исмоилов Рустам', 'Водитель'), ('Ахмедова Камила', 'Дизайнер'), ('Сафаров Шерзод', 'Директор'), ('Мирзаева Малика', 'Оператор'),
+              ('Холматов Отабек', 'Инженер'), ('Усмонова Зарина', 'Кассир')]
 
-DEMO_SCHOOLS = [
-    {'name': 'Школа №1' + DEMO_SUFFIX, 'city': 'Ташкент', 'slug': 'school1',
-     'classes': {'5-А': 'room201', '5-Б': 'room202', '9-А': 'room305'},
-     'cameras': [('school1_gate', 'Турникет главного входа', 'Главный вход', 'entry'),
-                 ('school1_room201', 'Камера каб. 201', 'Кабинет 201', 'classroom'),
-                 ('school1_room202', 'Камера каб. 202', 'Кабинет 202', 'classroom'),
-                 ('school1_room305', 'Камера каб. 305 (старая)', 'Кабинет 305', 'classroom'),
-                 ('school1_hall', 'Коридор 1 этаж', 'Коридор', 'observe')],
-     'flaky': {'school1_room305'}},
-    {'name': 'Школа №2' + DEMO_SUFFIX, 'city': 'Самарканд', 'slug': 'school2',
-     'classes': {'7-А': 'room12', '10-Б': 'room14'},
-     'cameras': [('school2_room12', 'Камера каб. 12', 'Кабинет 12', 'classroom'),
-                 ('school2_room14', 'Камера каб. 14', 'Кабинет 14', 'classroom')],
-     'flaky': set()},
-    {'name': 'Школа №3' + DEMO_SUFFIX, 'city': 'Бухара', 'slug': 'school3',
-     'classes': {'3-В': None}, 'cameras': [], 'flaky': set()},
-]
+
+def _demo_snap(seed, moment, camera):
+    """Cartoon stand-in for a pass photo (needs Pillow; without it the demo simply has no photos of passes)."""
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    face = Image.open(BytesIO(synthetic_avatar(seed, 200))).convert('RGB')
+    shade = 214 if 'Вход' in camera else 176
+    img = Image.new('RGB', (300, 380), (shade, shade, shade - 8))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((0, 300, 300, 380), fill=(shade - 50, shade - 52, shade - 60))
+    draw.rectangle((24, 20, 70, 300), fill=(shade - 28, shade - 26, shade - 24))
+    img.paste(face.resize((230, 230)), (35, 110))
+    draw.text((10, 8), moment.strftime('%d.%m.%Y %H:%M:%S'), fill=(20, 20, 20))
+    out = BytesIO()
+    img.save(out, 'JPEG', quality=80)
+    return out.getvalue()
 
 
 def cmd_seed_demo(args):
+    """One demo organisation with two gate cameras and three weeks of passes."""
     store = open_store(args)
     rnd = random.Random(args.random_seed)
-    existing = {s['name']: s for s in store.list_schools()}
-    demo_existing = [s for s in existing.values() if s['name'].endswith(DEMO_SUFFIX)]
-    if demo_existing and not args.reset:
-        raise SystemExit('Тестовые школы уже существуют. Запустите с --reset, чтобы пересоздать их.')
-    for s in demo_existing:
-        store.delete_school(s['id'])  # cascades to classes, students, photos, users, events
-    credentials = []
-    now = now_utc()
-    today = datetime.now(TZ).date()
-    for spec in DEMO_SCHOOLS:
-        school = store.create_school({'name': spec['name'], 'city': spec['city'], 'late_grace_min': 10})
-        sid = school['id']
-        cam_ids = {}
-        for key, name, room, kind in spec['cameras']:
-            cam_ids[key] = store.create_camera(sid, {'camera_key': key, 'name': name, 'room': room, 'kind': kind})['id']
-        for role, suffix in (('school_admin', 'admin'), ('teacher', 'teacher')):
-            username = f"{spec['slug']}_{suffix}"
-            for u in store.list_users():
-                if u['username'].lower() == username:
-                    store.delete_user(u['id'], {'id': 0, 'role': 'superadmin', 'username': 'seed'})
-            res = store.create_user({'username': username, 'role': role, 'school_id': sid,
-                                     'full_name': ('Администратор ' if role == 'school_admin' else 'Учитель ') + spec['name']})
-            credentials.append((spec['name'], role, username, res['password']))
-        token = store.create_token(sid, {'name': 'AI worker (demo)'})['token']
-        credentials.append((spec['name'], 'device_token', 'X-Ingest-Token', token))
+    demo = [s for s in store.list_schools() if s['name'].endswith(DEMO_SUFFIX)]
+    if demo and not args.reset:
+        raise SystemExit('Тестовая организация уже существует. Запустите с --reset, чтобы пересоздать её.')
+    for s in demo:
+        store.delete_school(s['id'])
+    name = 'Компания «Намуна»' + DEMO_SUFFIX
+    sid = store.create_school({'name': name, 'city': 'Ташкент'})['id']
+    store.update_school(sid, {'staff_start': '08:30', 'staff_end': '17:30', 'staff_workdays': [1, 2, 3, 4, 5]})
+    cams = {}
+    for key, title, kind in (('demo_in', 'Вход, 1 этаж', 'entry'), ('demo_out', 'Выход, 1 этаж', 'exit'), ('demo_hall', 'Коридор', 'observe')):
+        cams[key] = store.create_camera(sid, {'camera_key': key, 'name': title, 'room': title, 'kind': kind})['id']
+    for u in store.list_users():
+        if u['username'].lower() == 'demo_admin':
+            store.delete_user(u['id'], {'id': 0, 'role': 'superadmin', 'username': 'seed'})
+    password = store.create_user({'username': 'demo_admin', 'role': 'school_admin', 'school_id': sid, 'full_name': 'Директор (тест)'})['password']
+    people = []
+    for n, (full_name, position) in enumerate(DEMO_STAFF):
+        person = store.create_staff(sid, {'full_name': full_name, 'position': position, 'consent_confirmed': True})
+        store.add_photo(sid, person['id'], synthetic_avatar(person['code']), face_status='ok')
+        people.append((n, person['code']))
+    now, today, uptime = now_utc(), datetime.now(TZ).date(), set()
 
-        class_students = {}
-        counter = 1
-        for cname, room in spec['classes'].items():
-            cid = store.create_class(sid, {'name': cname})['id']
-            ids = []
-            for _ in range(rnd.randint(7, 10)):
-                fn, ln = rnd.choice(FIRST), rnd.choice(LAST)
-                if fn.endswith('а') and not ln.endswith('а'):
-                    ln += 'а'
-                elif not fn.endswith('а') and ln.endswith('а'):
-                    ln = ln[:-1]
-                code = f"{spec['slug'].upper()}-{counter:03d}"
-                counter += 1
-                st = store.create_student(sid, {'code': code, 'full_name': f'{ln} {fn}', 'class_id': cid,
-                                                'consent_confirmed': True})
-                for i in range(rnd.randint(1, 2)):
-                    store.add_photo(sid, st['id'], synthetic_avatar(f'{code}-{i}'), face_status='demo')
-                ids.append((st['id'], code))
-            class_students[cid] = (ids, f"{spec['slug']}_{room}" if room else None)
-            for weekday in range(1, 7):
-                subjects = rnd.sample(SUBJECTS, 6)
-                for n, (start, end) in enumerate(BELLS[:rnd.randint(4, 6)]):
-                    store.create_lesson(sid, {'class_id': cid, 'weekday': weekday, 'start_time': start, 'end_time': end,
-                                              'subject': subjects[n], 'teacher': rnd.choice(LAST) + ' ' + rnd.choice('АБВГДМНРС') + '.',
-                                              'camera_id': cam_ids.get(f"{spec['slug']}_{room}") if room else None})
-        _simulate_history(store, sid, spec, cam_ids, class_students, today, now, rnd)
+    def at(day, hhmm, spread=0):
+        return (datetime.combine(day, datetime.strptime(hhmm, '%H:%M').time(), TZ)
+                + timedelta(minutes=rnd.randint(-spread, spread) if spread else 0, seconds=rnd.randint(0, 59)))
 
-    print('\n=== Тестовые школы созданы ===')
-    print('Фото учеников — синтетические мультяшные аватары (не реальные дети); для AI они помечены как «демо».')
-    print('Сохраните пароли — они показываются один раз:\n')
-    for school, role, user, pw in credentials:
-        print(f'  {school:22} {role:13} {user:20} {pw}')
-
-
-def _simulate_history(store, sid, spec, cam_ids, class_students, today, now, rnd):
-    """Fake camera uptime + recognitions for the last 6 days so dashboards have data."""
-    uptime = set()
-    for days_back in range(0, 7):
-        day = today - timedelta(days=days_back)
-        if day.isoweekday() == 7:
+    def seen(code, cam, title, moment, confidence=None):
+        if moment <= now:
+            store.ingest(sid, {'camera_key': cam, 'event_uid': f'seed-{code}-{int(moment.timestamp())}', 'event_type': 'face_match',
+                               'verification_method': 'ai_face', 'person_code': code, 'confidence': confidence or round(rnd.uniform(0.5, 0.8), 3),
+                               'observed_at': moment.isoformat()}, _demo_snap(code, moment, title))
+    for back in range(20, -1, -1):
+        day = today - timedelta(days=back)
+        if day.isoweekday() > 5:
             continue
-        gate = cam_ids.get(f"{spec['slug']}_gate")
-        for cid, (students, cam_key) in class_students.items():
-            cam_id = cam_ids.get(cam_key) if cam_key else None
-            flaky = cam_key in spec['flaky']
-            lessons = [l for l in store.list_lessons(sid, cid) if l['weekday'] == day.isoweekday()]
-            absent = {s for s, _ in students if rnd.random() < 0.08}
-            for stid, code in students:
-                if gate and stid not in absent:
-                    t = datetime.combine(day, datetime.strptime('07:35', '%H:%M').time(), TZ) + timedelta(minutes=rnd.randint(0, 35))
-                    if t <= now:
-                        store.ingest(sid, {'camera_key': f"{spec['slug']}_gate", 'event_uid': f'seed-gate-{code}-{day}',
-                                           'event_type': 'access_granted', 'verification_method': 'card',
-                                           'person_code': code, 'observed_at': t.isoformat()})
-            for lesson in lessons:
-                start = datetime.combine(day, datetime.strptime(lesson['start_time'], '%H:%M').time(), TZ)
-                end = datetime.combine(day, datetime.strptime(lesson['end_time'], '%H:%M').time(), TZ)
-                if start > now or not cam_id:
-                    continue
-                t = start
-                while t < min(end, now):
-                    if not flaky or rnd.random() < 0.2:
-                        uptime.add((cam_id, minute_key(t)))
-                    t += timedelta(minutes=1)
-                if flaky:
-                    continue  # old camera: mostly offline -> lessons show "no data", not "absent"
-                for stid, code in students:
-                    if stid in absent:
-                        continue
-                    roll = rnd.random()
-                    if roll < 0.06:
-                        continue  # camera did not recognise this child -> "not seen"
-                    offset = rnd.randint(-4, 6) if roll < 0.92 else rnd.randint(12, 25)
-                    seen = start + timedelta(minutes=offset)
-                    if seen > now:
-                        continue
-                    conf = rnd.uniform(0.38, 0.44) if roll > 0.97 else rnd.uniform(0.48, 0.78)
-                    store.ingest(sid, {'camera_key': cam_key, 'event_uid': f"seed-face-{code}-{lesson['id']}-{day}",
-                                       'event_type': 'face_match', 'verification_method': 'ai_face',
-                                       'person_code': code, 'confidence': round(conf, 3), 'observed_at': seen.isoformat()})
+        t = at(day, '06:30')
+        while t < min(now, at(day, '21:00')):
+            uptime.add((cams['demo_in'], minute_key(t)))
+            t += timedelta(minutes=1)
+        for n, code in people:
+            roll = rnd.random()
+            if roll < 0.05 or (n == 8 and back < 2):
+                continue  # did not come
+            seen(code, 'demo_in', 'Вход', at(day, '08:20', 14) + timedelta(minutes=35 if roll > 0.88 else 0))
+            if rnd.random() < 0.7:  # lunch outside
+                out = at(day, '12:45', 20)
+                seen(code, 'demo_out', 'Выход', out)
+                seen(code, 'demo_in', 'Вход', out + timedelta(minutes=rnd.randint(18, 62)))
+            if roll < 0.12:
+                seen(code, 'demo_out', 'Выход', at(day, '15:20', 20))  # left early
+            elif rnd.random() < 0.94:
+                seen(code, 'demo_out', 'Выход', at(day, '17:44', 13))
+    seen(people[5][1], 'demo_in', 'Вход', now - timedelta(minutes=8), 0.39)  # one doubtful match to review
     with store.connect() as db:
         db.executemany('INSERT OR IGNORE INTO camera_uptime(camera_id,minute) VALUES(?,?)', sorted(uptime))
-        for key, cam_id in cam_ids.items():
-            if key not in spec['flaky'] and not key.endswith('_hall'):
-                db.execute('UPDATE cameras SET last_seen_at=?,last_ok=1 WHERE id=?', (iso(now), cam_id))
-        db.execute('INSERT INTO audit(at,user_id,username,school_id,action,detail) VALUES(?,?,?,?,?,?)',
-                   (iso(now), None, 'seed', sid, 'demo.seed', spec['name']))
+        db.execute("UPDATE cameras SET last_seen_at=?,last_ok=1 WHERE school_id=? AND kind<>'observe'", (iso(now), sid))
+    print(f'Создано: {name}. Лица нарисованы, это не реальные люди.')
+    print(f'Вход в кабинет (показывается один раз): demo_admin / {password}')
 
 
 def main(argv=None):
@@ -433,17 +378,17 @@ def main(argv=None):
     p.add_argument('--prompt', action='store_true')
     p.add_argument('--password-env')
     p.set_defaults(fn=cmd_set_password)
-    p = sub.add_parser('seed-demo', help='Создать тестовые школы, классы, учеников, расписание и события')
-    p.add_argument('--reset', action='store_true', help='Удалить и пересоздать ранее созданные тестовые школы')
+    p = sub.add_parser('seed-demo', help='Создать тестовую организацию с сотрудниками и проходами')
+    p.add_argument('--reset', action='store_true', help='Удалить и пересоздать ранее созданную тестовую организацию')
     p.add_argument('--random-seed', type=int, default=None)
     p.set_defaults(fn=cmd_seed_demo)
-    p = sub.add_parser('worker-config', help='Создать токен и конфиг AI-воркера со всеми камерами школы')
+    p = sub.add_parser('worker-config', help='Создать токен и конфиг AI-воркера со всеми камерами клиента')
     p.add_argument('--school-id', type=int, required=True)
     p.add_argument('--api', default='http://127.0.0.1:8080')
     p.add_argument('--out')
     p.add_argument('--force', action='store_true')
     p.set_defaults(fn=cmd_worker_config)
-    p = sub.add_parser('purge', help='Удалить события/отметки старше N дней')
+    p = sub.add_parser('purge', help='Удалить проходы и отметки старше N дней')
     p.add_argument('--days', type=int, default=365)
     p.set_defaults(fn=cmd_purge)
     p = sub.add_parser('import-staff', help='Импорт сотрудников (ФИО, должность, ПИНФЛ, фото) из таблицы Word .docx')

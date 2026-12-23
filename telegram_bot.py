@@ -1,8 +1,7 @@
-"""Telegram notifications: ONE platform bot shared by all schools (stdlib only, long polling).
+"""Telegram notifications: ONE platform bot shared by all clients (stdlib only, long polling).
 
-* Parents subscribe with a personal deep link  t.me/<bot>?start=<code>  -> only their own child.
-* Staff (admins/teachers) subscribe with a one-time link from their profile.
-* A school group (e.g. teachers' chat) is bound with  /link <code>  sent in the group.
+* Administrators subscribe with a one-time link from the cabinet; employees with their phone number or a personal link.
+* A group of the administration is bound with  /link <code>  sent in the group.
 * The notifier thread turns attendance changes into messages, de-duplicated in the DB.
 
 The bot does nothing until a superadmin enables it in the panel (protects other bots that
@@ -21,32 +20,25 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timedelta
 
 import billing
-from core import TZ, CAMERA_ONLINE_SECONDS, InputError, NotFound, from_iso, iso, local_today, now_utc, subscription
+from core import InputError, NotFound, iso, now_utc
 
 LOG = logging.getLogger('telegram')
 TOKEN_RE = re.compile(r'^\d{6,12}:[A-Za-z0-9_-]{30,50}$')
 
 TEXT = {
     'ru': {
-        'help': 'Бот посещаемости школы.\n\nЧтобы получать уведомления, откройте персональную ссылку, которую выдала школа.\n'
-                '/status — посещаемость сегодня\n/stop — отписаться\n/lang — сменить язык',
-        'linked_parent': '✅ Вы подписаны на уведомления о посещаемости: {name} ({cls}, {school}).',
-        'linked_staff': '✅ Уведомления школы «{school}» подключены для {name}.',
-        'linked_group': '✅ Группа подключена к уведомлениям школы «{school}».',
-        'bad_code': '❌ Ссылка недействительна или устарела. Попросите в школе новую.',
+        'help': 'Бот учёта рабочего времени.\n\nЧтобы получать уведомления, откройте ссылку от администратора вашей организации.\n'
+                '/status — кто пришёл сегодня\n/stop — отписаться\n/lang — сменить язык',
+        'linked_staff': '✅ Уведомления «{school}» подключены для {name}.',
+        'linked_group': '✅ Группа подключена к уведомлениям «{school}».',
+        'bad_code': '❌ Ссылка недействительна или устарела. Попросите у администратора новую.',
         'stopped': 'Вы отписаны от всех уведомлений.',
         'nothing': 'Вы пока ни на что не подписаны.',
-        'arrived': '🟢 {name} пришёл(ла) в школу в {time} ({lesson}).',
-        'late': '🟡 {name} опоздал(а): {lesson}, отмечен(а) в {time}.',
-        'absent_first': '🔴 {name} не отмечен(а) на уроке «{lesson}» ({slot}). Если ребёнок болеет — сообщите классному руководителю.',
-        'absent_after': '🟠 {name} был(а) в школе, но отсутствует на уроке «{lesson}» ({slot}).',
-        'camera_down': '⚠️ Камера «{camera}» не работает во время урока {cls} «{lesson}» ({slot}). Отметьте посещаемость вручную.',
+        'camera_down': '⚠️ Камера «{camera}» не работает в рабочее время. Проверьте камеру и компьютер с AI: пока она молчит, приход не отмечается.',
         'status_line': '{name}: {status}',
         'lang_set': 'Язык: русский',
-        'summary': '📊 Сводка посещаемости за {day}\n\n{text}',
         'group_only_admin': 'Команда работает только в группе.',
         'update': '🆕 Доступно обновление платформы посещаемости ({count}):\n{changes}\n\n{url}\n'
                   'Установка — вручную администратором (в установке есть свои доработки).',
@@ -60,7 +52,6 @@ TEXT = {
         'staff_late_self': '⏰ {name}, вы отмечены опоздавшим: камера КПП увидела вас в {time} (начало рабочего дня {start}).\n'
                            'Если это ошибка — сообщите администрации.',
         'message': '📩 Сообщение от администрации «{school}»:\n\n{text}',
-        'message_parent': '📩 Сообщение от администрации «{school}» о {name}:\n\n{text}',
         'client_sub_warn': '⏳ Подписка на Camera Attendance заканчивается через {days} дн. ({until}). Чтобы сервис работал без перерыва, свяжитесь с нами для продления.',
         'client_sub_expired': '⛔ Подписка на Camera Attendance закончилась. До {grace} всё работает, затем кабинет перейдёт в режим только чтения и уведомления остановятся. Свяжитесь с нами для продления.',
         'srv_up': '✅ Сервер платформы запущен ({time}). Бот работает.',
@@ -74,22 +65,16 @@ TEXT = {
         'disk_low': '💾 На сервере мало места: свободно {free}. Почистите старые данные (manage.py purge) или увеличьте диск.',
     },
     'uz': {
-        'help': 'Maktab davomat boti.\n\nXabarnomalarni olish uchun maktab bergan shaxsiy havolani oching.\n'
+        'help': 'Ish vaqti hisobi boti.\n\nXabarnomalarni olish uchun tashkilotingiz administratori bergan havolani oching.\n'
                 '/status — bugungi davomat\n/stop — obunani bekor qilish\n/lang — tilni almashtirish',
-        'linked_parent': '✅ Davomat xabarnomalariga obuna bo‘ldingiz: {name} ({cls}, {school}).',
-        'linked_staff': '✅ «{school}» maktabi xabarnomalari {name} uchun ulandi.',
-        'linked_group': '✅ Guruh «{school}» maktabi xabarnomalariga ulandi.',
-        'bad_code': '❌ Havola yaroqsiz yoki muddati o‘tgan. Maktabdan yangisini so‘rang.',
+        'linked_staff': '✅ «{school}» xabarnomalari {name} uchun ulandi.',
+        'linked_group': '✅ Guruh «{school}» xabarnomalariga ulandi.',
+        'bad_code': '❌ Havola yaroqsiz yoki muddati o‘tgan. Administratordan yangisini so‘rang.',
         'stopped': 'Barcha xabarnomalardan obuna bekor qilindi.',
         'nothing': 'Hozircha hech narsaga obuna emassiz.',
-        'arrived': '🟢 {name} maktabga {time} da keldi ({lesson}).',
-        'late': '🟡 {name} kechikdi: {lesson}, {time} da qayd etildi.',
-        'absent_first': '🔴 {name} «{lesson}» darsida ({slot}) qayd etilmadi. Farzandingiz kasal bo‘lsa, sinf rahbariga xabar bering.',
-        'absent_after': '🟠 {name} maktabda edi, lekin «{lesson}» darsida ({slot}) yo‘q.',
-        'camera_down': '⚠️ «{camera}» kamerasi {cls} «{lesson}» darsi ({slot}) vaqtida ishlamayapti. Davomatni qo‘lda belgilang.',
+        'camera_down': '⚠️ «{camera}» kamerasi ish vaqtida ishlamayapti. Kamera va AI kompyuterini tekshiring: u ishlamaguncha kelganlar belgilanmaydi.',
         'status_line': '{name}: {status}',
         'lang_set': 'Til: o‘zbekcha',
-        'summary': '📊 {day} davomat hisoboti (rus tilida)\n\n{text}',
         'group_only_admin': 'Buyruq faqat guruhda ishlaydi.',
         'update': '🆕 Davomat platformasi uchun yangilanish mavjud ({count}):\n{changes}\n\n{url}\n'
                   'O‘rnatish administrator tomonidan qo‘lda bajariladi.',
@@ -102,58 +87,52 @@ TEXT = {
         'staff_late_self': '⏰ {name}, siz kechikkan deb belgilandingiz: KPP kamerasi sizni {time} da ko‘rdi (ish kuni {start} da boshlanadi).\n'
                            'Agar bu xato bo‘lsa — maʼmuriyatga xabar bering.',
         'message': '📩 «{school}» maʼmuriyatidan xabar:\n\n{text}',
-        'message_parent': '📩 «{school}» maʼmuriyatidan {name} haqida xabar:\n\n{text}',
         'client_sub_warn': '⏳ Camera Attendance obunasi {days} kundan keyin tugaydi ({until}). Uzluksiz ishlashi uchun uzaytirish bo‘yicha biz bilan bog‘laning.',
         'client_sub_expired': '⛔ Camera Attendance obunasi tugadi. {grace} gacha hammasi ishlaydi, keyin kabinet faqat o‘qish rejimiga o‘tadi va xabarnomalar to‘xtaydi.',
     },
 }
 STATUS_WORD = {
-    'ru': {'present': 'присутствует', 'late': 'опоздал(а)', 'absent': 'отсутствует', 'excused': 'уважительная причина',
-           'not_seen': 'не замечен(а)', 'no_data': 'нет данных', 'needs_review': 'проверяется', 'upcoming': 'уроки ещё не начались',
-           'in_progress': 'идёт урок', 'day_off': 'выходной'},
-    'uz': {'present': 'darsda', 'late': 'kechikdi', 'absent': 'yo‘q', 'excused': 'sababli', 'not_seen': 'ko‘rinmadi',
-           'no_data': 'maʼlumot yo‘q', 'needs_review': 'tekshirilmoqda', 'upcoming': 'darslar boshlanmagan', 'in_progress': 'dars ketmoqda',
-           'day_off': 'dam olish kuni'},
+    'ru': {'present': 'пришёл вовремя', 'late': 'опоздал(а)', 'absent': 'отсутствует', 'excused': 'уважительная причина',
+           'not_seen': 'ещё не пришёл', 'no_data': 'нет данных', 'needs_review': 'проверяется', 'upcoming': 'рабочий день не начался',
+           'day_off': 'выходной'},
+    'uz': {'present': 'vaqtida keldi', 'late': 'kechikdi', 'absent': 'yo‘q', 'excused': 'sababli', 'not_seen': 'hali kelmadi',
+           'no_data': 'maʼlumot yo‘q', 'needs_review': 'tekshirilmoqda', 'upcoming': 'ish kuni boshlanmagan', 'day_off': 'dam olish kuni'},
 }
 
 
 # ---------------------------------------------------------------- bot profile (one-click setup)
 # Applied by the superadmin from the panel: name, descriptions, command menu and avatar.
 # '' = default language (Russian); 'uz' = shown to users whose Telegram is in Uzbek.
-PROFILE_VERSION = 2  # bump when PROFILE or the avatar changes: running servers re-apply it once on start
+PROFILE_VERSION = 3  # bump when PROFILE or the avatar changes: running servers re-apply it once on start
 PROFILE = {
     '': {
-        'name': 'CameraAI · Посещаемость',
-        'short_description': 'Посещаемость по камерам: пришёл, опоздал, пропустил. '
-                             'Для родителей, сотрудников и администрации.',
-        'description': '👋 CameraAI — посещаемость по обычным камерам.\n\n'
-                       'Камеры школы или компании сами отмечают, кто пришёл, а бот сразу пишет:\n'
-                       '👨‍👩‍👧 родителям — пришёл, опоздал, не был на уроке\n'
-                       '👔 сотрудникам — отметка об опоздании и сообщения руководства\n'
-                       '🏫 администрации — опоздавшие, камеры без связи, сводка дня\n\n'
-                       'Подключение: откройте ссылку от школы или организации. '
+        'name': 'CameraAI · Рабочее время',
+        'short_description': 'Кто из сотрудников пришёл, опоздал или вышел. По обычным камерам, без карточек.',
+        'description': '👋 CameraAI отмечает приход и уход сотрудников по камерам на входе.\n\n'
+                       'Бот пишет:\n'
+                       '🏢 администрации: кто опоздал, кто не пришёл, какая камера не работает\n'
+                       '👔 сотруднику: отметка об опоздании и сообщения руководства\n\n'
+                       'Подключение: откройте ссылку от вашей организации. '
                        'Сотрудник может просто нажать «Старт» и отправить свой номер.\n\n'
                        '/status — сегодня\n/lang — o‘zbekcha\n/stop — отписаться',
-        'commands': [('start', 'Начать / подключиться'), ('status', 'Посещаемость сегодня'),
+        'commands': [('start', 'Начать / подключиться'), ('status', 'Кто пришёл сегодня'),
                      ('lang', 'Сменить язык: русский / o‘zbekcha'), ('stop', 'Отписаться от уведомлений')],
-        'group_commands': [('link', 'Подключить группу: /link КОД'), ('status', 'Посещаемость сегодня'),
+        'group_commands': [('link', 'Подключить группу: /link КОД'), ('status', 'Кто пришёл сегодня'),
                            ('stop', 'Отключить группу от уведомлений')],
     },
     'uz': {
-        'name': 'CameraAI · Davomat',
-        'short_description': 'Kameralar orqali davomat: keldi, kechikdi, qoldirdi. '
-                             'Ota-onalar, xodimlar va rahbariyat uchun.',
-        'description': '👋 CameraAI — oddiy kameralar orqali davomat.\n\n'
-                       'Maktab yoki kompaniya kameralari kim kelganini o‘zi belgilaydi, bot esa darhol yozadi:\n'
-                       '👨‍👩‍👧 ota-onalarga — keldi, kechikdi, darsda bo‘lmadi\n'
-                       '👔 xodimlarga — kechikish haqida va rahbariyat xabarlari\n'
-                       '🏫 rahbariyatga — kechikkanlar, aloqasiz kameralar, kun yakuni\n\n'
-                       'Ulanish: maktab yoki tashkilot bergan havolani oching. '
+        'name': 'CameraAI · Ish vaqti',
+        'short_description': 'Xodimlardan kim keldi, kechikdi yoki chiqib ketdi. Oddiy kameralar orqali, kartasiz.',
+        'description': '👋 CameraAI xodimlarning kelishi va ketishini kirishdagi kameralar orqali belgilaydi.\n\n'
+                       'Bot yozadi:\n'
+                       '🏢 maʼmuriyatga: kim kechikdi, kim kelmadi, qaysi kamera ishlamayapti\n'
+                       '👔 xodimga: kechikish haqida va rahbariyat xabarlari\n\n'
+                       'Ulanish: tashkilotingiz bergan havolani oching. '
                        'Xodim «Start»ni bosib, o‘z raqamini yuborishi kifoya.\n\n'
                        '/status — bugun\n/lang — русский\n/stop — obunani bekor qilish',
-        'commands': [('start', 'Boshlash / ulanish'), ('status', 'Bugungi davomat'),
+        'commands': [('start', 'Boshlash / ulanish'), ('status', 'Bugun kim keldi'),
                      ('lang', 'Tilni almashtirish: o‘zbekcha / русский'), ('stop', 'Xabarnomalardan voz kechish')],
-        'group_commands': [('link', 'Guruhni ulash: /link KOD'), ('status', 'Bugungi davomat'),
+        'group_commands': [('link', 'Guruhni ulash: /link KOD'), ('status', 'Bugun kim keldi'),
                            ('stop', 'Guruhni xabarnomalardan uzish')],
     },
 }
@@ -257,9 +236,8 @@ class TelegramAPI:
 
 
 class Bot:
-    def __init__(self, store, token_loader, api_factory=TelegramAPI, summary_fn=None, update_fn=None):
+    def __init__(self, store, token_loader, api_factory=TelegramAPI, update_fn=None):
         self.store = store
-        self.summary_fn = summary_fn  # (school_id, day) -> {'text', ...}; daily report for staff chats
         self.update_fn = update_fn  # () -> [(chat_id, lang, 'update', fields)]; platform update notices for admins
         self.token_loader = token_loader
         self.api_factory = api_factory
@@ -469,7 +447,7 @@ class Bot:
             except (NotFound, InputError):
                 self.send(chat_id, t(lang, 'bad_code'))
                 return
-            key = {'parent': 'linked_parent', 'staff': 'linked_staff', 'group': 'linked_group', 'self': 'linked_self',
+            key = {'staff': 'linked_staff', 'group': 'linked_group', 'self': 'linked_self',
                    'platform': 'linked_platform'}[info['kind']]
             self.send(chat_id, t(lang, key, **info))
         elif cmd == '/stop':
@@ -490,14 +468,12 @@ class Bot:
 
     # ---------------------------------------------------------------- notifications
     def run_notifications(self, now=None):
-        """One pass: turn today's attendance into parent/staff messages exactly once."""
+        """One pass: turn today's attendance into messages exactly once."""
         sent = 0
         items = list(self.store.tg_pending_notifications(now))
         items += self.store.tg_staff_digests(now)
         items += billing.client_notifications(self.store, now)
         items += billing.platform_notifications(self.store, now, started_at=self.started_at)
-        if self.summary_fn is not None:
-            items += self.daily_summaries(now)
         if self.update_fn is not None:
             items += self.update_fn()
         for item in items:
@@ -509,24 +485,3 @@ class Bot:
                 else:
                     self.store.tg_unmark_sent(item_key)
         return sent
-
-    def daily_summaries(self, now=None):
-        """Once per school day, at the school's summary_time, a report for staff chats and groups."""
-        now = now or now_utc()
-        local = now.astimezone(TZ)
-        day = local.date().isoformat()
-        out = []
-        for sid, chats in self.store.tg_staff_chats().items():
-            school = self.store.get_school(sid)
-            if local.strftime('%H:%M') < school.get('summary_time', '15:00') or subscription(school, local.date())['read_only']:
-                continue
-            key = f'sum:{sid}:{day}'
-            pending = [(chat, lang) for chat, lang in chats if not self.store.tg_was_sent(f'{key}:{chat}')]
-            if not pending:
-                continue
-            summary = self.store.get_summary(sid, day) or self.summary_fn(sid, day)
-            if 'уроков по расписанию не было' in summary['text']:
-                continue
-            for chat, lang in pending:
-                out.append((chat, lang, 'summary', {'day': day, 'text': summary['text'], '_dedupe': key}))
-        return out

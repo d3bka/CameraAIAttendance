@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import core  # noqa: E402
 import telegram_bot  # noqa: E402
-from core import TZ, Store, minute_key  # noqa: E402
+from core import TZ, Store  # noqa: E402
 
 core.PBKDF2_ITERATIONS = 1000
 
@@ -44,96 +44,21 @@ class TelegramTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.tmp = tempfile.TemporaryDirectory()
         s = self.store = Store(Path(self.tmp.name) / 'db.sqlite3')
-        self.sid = s.create_school({'name': 'Школа 1'})['id']
-        s.update_school(self.sid, {'notify_mode': 'all'})   # these tests cover every parent message; 'late' is tested apart
+        self.sid = s.create_school({'name': 'Компания 1'})['id']
+        s.update_school(self.sid, {'staff_workdays': '1,2,3,4,5,6,7', 'staff_digest': False})
         self.admin = s.create_user({'username': 'adm', 'role': 'school_admin', 'school_id': self.sid})['user']
-        s.create_camera(self.sid, {'camera_key': 'room', 'name': 'Каб. 101', 'room': '101', 'kind': 'classroom'})
-        self.cam = s.list_cameras(self.sid)[0]['id']
-        cid = s.create_class(self.sid, {'name': '5-А'})['id']
-        self.a = s.create_student(self.sid, {'code': 'A', 'full_name': 'Алиев Азиз', 'class_id': cid, 'consent_confirmed': True})['id']
-        self.b = s.create_student(self.sid, {'code': 'B', 'full_name': 'Бакирова Лола', 'class_id': cid, 'consent_confirmed': True})['id']
-        self.day = (datetime.now(TZ) - timedelta(days=1)).date()
-        at = lambda hm: datetime.combine(self.day, datetime.strptime(hm, '%H:%M').time(), TZ)
-        self.at = at
-        s.create_lesson(self.sid, {'class_id': cid, 'weekday': self.day.isoweekday(), 'start_time': '10:00', 'end_time': '10:45',
-                                   'subject': 'Математика', 'camera_id': self.cam})
-        s.ingest(self.sid, {'camera_key': 'room', 'event_uid': 'e1', 'event_type': 'face_match', 'verification_method': 'ai_face',
-                            'person_code': 'A', 'confidence': 0.7, 'observed_at': at('10:03').isoformat()})
-        with s.connect() as db:
-            t = at('10:00')
-            while t < at('10:45'):
-                db.execute('INSERT INTO camera_uptime(camera_id,minute) VALUES(?,?)', (self.cam, minute_key(t)))
-                t += timedelta(minutes=1)
+        s.create_camera(self.sid, {'camera_key': 'gate', 'name': 'Вход', 'room': 'Вход', 'kind': 'entry'})
+        self.a = s.create_staff(self.sid, {'code': 'A', 'full_name': 'Алиев Азиз', 'consent_confirmed': True})['id']
         s.set_setting('telegram_enabled', '1')
         s.set_setting('telegram_bot_username', 'test_bot')
         self.api = FakeAPI()
         self.bot = telegram_bot.Bot(s, lambda: '123456789:' + 'x' * 35, api_factory=lambda token: self.api)
         self.assertTrue(self.bot._ensure_api())
+        self.noon = datetime.now(TZ).replace(hour=12, minute=0, second=0, microsecond=0)
 
     def tearDown(self):
         self.store.close()
         self.tmp.cleanup()
-
-    def link_parent(self, student_id, chat_id, chat_type='private'):
-        code = self.store.tg_parent_codes(self.sid, [student_id])[0]['tg_code']
-        self.bot.handle_update(update(chat_id, f'/start {code}', chat_type))
-        return code
-
-    def test_parent_links_and_notifications(self):
-        code = self.link_parent(self.a, 111)
-        self.assertIn('Алиев Азиз', self.api.sent[-1][1])
-        self.bot.handle_update(update(222, f'/start {code}'))            # second parent, same link
-        self.link_parent(self.b, 333)
-        self.api.sent.clear()
-        n = self.bot.run_notifications(now=self.at('11:00'))
-        msgs = dict(((c, m) for c, m in self.api.sent))
-        self.assertEqual(n, 3)
-        self.assertIn('пришёл', msgs[111])
-        self.assertIn('10:03', msgs[111])
-        self.assertIn('пришёл', msgs[222])
-        self.assertIn('Бакирова Лола', msgs[333])
-        self.assertIn('не отмечен', msgs[333])
-        self.assertEqual(self.bot.run_notifications(now=self.at('11:05')), 0)   # sent exactly once
-        self.assertEqual(self.bot.run_notifications(now=self.at('18:00')), 0)   # nothing new later either
-
-    def test_parent_link_privacy(self):
-        code = self.store.tg_parent_codes(self.sid, [self.a])[0]['tg_code']
-        self.bot.handle_update(update(-100, f'/start {code}', 'supergroup'))     # parent link in a group chat
-        self.assertIn('недействительна', self.api.sent[-1][1])
-        self.assertEqual(self.store.tg_subscribers(self.sid)['parents'], {})
-        self.bot.handle_update(update(5, '/start pAAAAAAAAAAAAAAAAAAAAAAAAAAAA'))
-        self.assertIn('недействительна', self.api.sent[-1][1])
-        for chat in (11, 12, 13, 14):
-            self.bot.handle_update(update(chat, f'/start {code}'))
-        self.bot.handle_update(update(15, f'/start {code}'))                     # 5th use: limit is 4
-        self.assertIn('недействительна', self.api.sent[-1][1])
-
-    def test_staff_group_camera_alert(self):
-        staff_code = self.store.tg_staff_code(self.admin)
-        self.bot.handle_update(update(444, f'/start {staff_code}'))
-        group_code = self.store.tg_group_code(self.sid)
-        self.bot.handle_update(update(-500, f'/link@test_bot {group_code}', 'group'))
-        self.assertIn('Группа подключена', self.api.sent[-1][1])
-        self.bot.handle_update(update(-501, f'/start {staff_code}', 'group'))    # staff link is private-only
-        self.assertIn('недействительна', self.api.sent[-1][1])
-        self.api.sent.clear()
-        self.assertEqual(self.bot.run_notifications(now=self.at('10:20')), 2)   # camera never sent a heartbeat
-        self.assertTrue(all('Каб. 101' in m for _, m in self.api.sent))
-        self.assertEqual(self.bot.run_notifications(now=self.at('10:30')), 0)
-
-    def test_commands_and_blocking(self):
-        self.link_parent(self.a, 111)
-        self.bot.handle_update(update(111, '/lang'))
-        self.assertIn('o‘zbekcha', self.api.sent[-1][1])
-        self.bot.handle_update(update(111, '/status'))
-        self.assertIn('Алиев Азиз', self.api.sent[-1][1])
-        self.api.fail_chats[111] = 403                                           # parent blocked the bot
-        self.bot.run_notifications(now=self.at('11:00'))
-        self.assertEqual(self.store.tg_subscribers(self.sid)['parents'], {})
-        self.link_parent(self.b, 333)
-        self.bot.handle_update(update(333, '/stop'))
-        self.assertIn('отписаны', self.api.sent[-1][1])
-        self.assertEqual(self.store.tg_subscribers(self.sid)['parents'], {})
 
     def test_recovers_after_conflict(self):
         answers = [{'ok': False, 'error_code': 409, 'description': 'Conflict'}, {'ok': True, 'result': []}]
@@ -154,6 +79,37 @@ class TelegramTests(unittest.TestCase):
         self.assertIsNone(self.store.get_setting('telegram_enabled'))
         with self.assertRaises(core.InputError):
             telegram_bot.TelegramAPI('not-a-token')
+
+    def test_commands_and_blocking(self):
+        code = self.store.tg_staff_code(self.admin)
+        self.bot.handle_update(update(111, f'/start {code}'))
+        self.assertIn('Компания 1', self.api.sent[-1][1])
+        self.bot.handle_update(update(222, f'/start {code}'))                     # one-time link
+        self.assertIn('недействительна', self.api.sent[-1][1])
+        self.bot.handle_update(update(111, '/status'))
+        self.assertIn('Компания 1: 0/1', self.api.sent[-1][1])
+        self.bot.handle_update(update(111, '/lang'))
+        self.assertIn('o‘zbekcha', self.api.sent[-1][1])
+        self.bot.handle_update(update(111, '/stop'))
+        self.assertEqual(self.store.tg_client_admin_chats(self.sid), [])
+
+    def test_group_hears_about_a_dead_gate_camera_once(self):
+        code = self.store.tg_group_code(self.sid)
+        self.bot.handle_update(update(-5, f'/link {code}', 'group'))
+        self.assertEqual(self.store.tg_pending_notifications(self.noon), [])      # never connected: unfinished setup, not an outage
+        with self.store.connect() as db:
+            db.execute('UPDATE cameras SET last_seen_at=?, last_ok=1', (core.iso(self.noon - timedelta(hours=1)),))
+        items = self.store.tg_pending_notifications(self.noon)
+        self.assertEqual([(i[0], i[2], i[3]['camera']) for i in items], [(-5, 'camera_down', 'Вход')])
+        self.api.sent.clear()
+        self.bot.run_notifications(self.noon)
+        self.bot.run_notifications(self.noon)
+        self.assertEqual(len([1 for chat, text in self.api.sent if 'не работает' in text]), 1)
+        self.assertEqual(self.store.tg_pending_notifications(self.noon.replace(hour=22)), [])  # not at night
+
+    def test_both_languages_have_the_same_messages(self):
+        only_ru = set(telegram_bot.TEXT['ru']) - set(telegram_bot.TEXT['uz'])
+        self.assertFalse({k for k in only_ru if not k.startswith(('sub_', 'platform_', 'linked_platform', 'srv_', 'disk_', 'new_', 'client_offline'))})
 
 
 if __name__ == '__main__':

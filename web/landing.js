@@ -19,14 +19,14 @@ document.addEventListener('DOMContentLoaded', () => {
     if (me && me.user) for (const id of ['login-link', 'foot-login']) { const a = document.getElementById(id); if (a) a.textContent = 'Открыть кабинет'; }
   }).catch(() => {});
 
-  // Paper roll call: 30 pupils, a hand ticks them one by one while the hours lost grow with the scroll.
+  // Paper timesheet: 30 days, a hand ticks them one by one while the hours lost grow with the scroll.
   const ticks = $('#ticks'), marks = [];
   for (let i = 0; i < 30; i++) { const m = document.createElement('i'); m.textContent = [4, 11, 23].includes(i) ? 'н' : '✓'; if ([4, 11, 23].includes(i)) m.className = 'no'; ticks.append(m); marks.push(m); }
   if (still) { marks.forEach((m) => m.classList.add('on')); } else {
     const year = $('.year'), flip = $('.flip'), hours = $('#hours');
     const scroll = () => {
       const h = innerHeight, p = clamp(-year.getBoundingClientRect().top / (1.4 * h));
-      hours.textContent = Math.round(p * 85);
+      hours.textContent = Math.round(p * 62);
       marks.forEach((m, i) => m.classList.toggle('on', i < p * 30));
       const c = clamp(-flip.getBoundingClientRect().top / (0.9 * h));
       const st = flip.querySelector('.stick'); st.style.setProperty('--c', c * c * 120 + '%'); st.style.setProperty('--o', clamp((c - 0.45) * 4));
@@ -34,7 +34,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let wait; addEventListener('scroll', () => { wait ??= requestAnimationFrame(() => { wait = null; scroll(); }); }, { passive: true });
     addEventListener('resize', scroll); scroll();
 
-    // Lesson facts fill in like a fresh mark.
+    // Facts fill in like a fresh mark.
     const facts = [...document.querySelectorAll('.facts dd')], texts = facts.map((f) => f.textContent);
     facts.forEach((f) => { f.textContent = '…'; });
     seen($('.facts'), () => facts.forEach((f, i) => setTimeout(() => {

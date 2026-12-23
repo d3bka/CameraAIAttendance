@@ -150,15 +150,15 @@ class HttpFlowTests(unittest.TestCase):
         self.req('/api/worker/nvr-scan', 'POST', {'nvr_id': self.nid, 'error': 'NVR отклонил логин или пароль'}, tok)
         status, _, body = self.req(url, headers=auth)
         self.assertEqual(status, 400)
-        self.assertIn('компьютера AI в школе', json.loads(body)['error'])
+        self.assertIn('компьютера с AI', json.loads(body)['error'])
 
     def test_no_worker_explains_lan_address(self):
         auth = self.admin()
         with mock.patch.object(nvr, 'scan', side_effect=nvr.NvrError('NVR 10.10.2.250:80 недоступен')):
             status, _, body = self.req(f'/api/s/{self.a}/nvrs/{self.nid}/channels?fresh=1', headers=auth)
         self.assertEqual(status, 400)
-        self.assertIn('локальной сети школы', json.loads(body)['error'])
-        self.assertIn('Запустите AI-воркер', json.loads(body)['error'])
+        self.assertIn('локальной сети клиента', json.loads(body)['error'])
+        self.assertIn('Запустите программу на компьютере с AI', json.loads(body)['error'])
 
     def test_old_worker_is_told_to_update(self):
         auth = self.admin()
